@@ -52,7 +52,7 @@ flowchart LR
 请求链路：
 
 - **文档入库**：上传 -> 保存对象存储 -> 创建 `documents` + `document_tasks` -> worker 领取任务 -> parser 解析 -> chunk 切分 -> embedding -> 写入 `document_chunks` -> 文档状态 `ready`。
-- **问答**：检索（向量优先、关键词兜底）-> rerank（可选）-> 组装 Prompt -> LLM 流式生成 -> SSE 推送 `citations` / `delta` / `done`。
+- **问答**：向量召回 + 关键词召回 -> RRF 融合去重 -> rerank（取 top 5）-> 组装 Prompt -> LLM 流式生成 -> SSE 推送 `citations` / `delta` / `done`。
 
 ## 目录结构
 
@@ -61,13 +61,15 @@ cmd/
   api/             HTTP 服务入口
   worker/          异步任务 worker 入口
   migrate/         数据库迁移入口
+  eval/            检索评估入口（Recall@K / MRR / nDCG@10）
 internal/
   api/             路由、中间件、handler、SSE
   auth/            JWT 与密码哈希
   chat/            会话与消息
   chunk/           递归文本切分（含单元测试）
   config/          配置加载（YAML + 环境变量）
-  db/              连接与迁移执行
+  db/              连接、迁移执行与向量维度自检
+  eval/            检索评估指标
   document/        文档服务与 parser 客户端
   embedding/       Embedding 接口与 OpenAI 兼容适配器
   knowledge/       知识库与成员鉴权
@@ -80,7 +82,8 @@ internal/
   storage/         S3 / 本地目录存储
   task/            document_tasks 轮询 worker
 configs/config.yaml
-migrations/        0001_init.up.sql / 0001_init.down.sql
+migrations/        0001_init.{up,down}.sql / 0002_embedding_dim_1024.{up,down}.sql
+scripts/eval/      评估示例数据与说明
 docs/api-contract.md
 Dockerfile
 Makefile
@@ -160,10 +163,22 @@ Makefile
 | `EMBEDDING_BASE_URL` | Embedding 地址（含 `/v1`） | 空 |
 | `EMBEDDING_API_KEY` | Embedding 密钥 | 空 |
 | `EMBEDDING_MODEL` | Embedding 模型名 | 空 |
-| `EMBEDDING_DIM` | 向量维度，必须与模型和迁移一致 | `1536` |
-| `RERANK_BASE_URL` | Rerank 地址 | 空 |
+| `EMBEDDING_DIM` | 向量维度；BGE-M3 为 `1024`，必须与模型输出和 `vector(N)` 列一致 | `1024` |
+| `EMBEDDING_BATCH_SIZE` | 单次 embedding 请求文本条数 | `8` |
+| `EMBEDDING_MAX_RETRIES` | embedding 重试次数（仅网络错误/5xx/429） | `2` |
+| `EMBEDDING_VERSION` | 写入 `document_chunks.embedding_version` 的版本标记 | 空 |
+| `RERANK_BASE_URL` | Rerank 地址（如 Xinference 的 `/v1`） | 空 |
 | `RERANK_API_KEY` | Rerank 密钥 | 空 |
-| `RERANK_MODEL` | Rerank 模型名 | 空 |
+| `RERANK_MODEL` | Rerank 模型 UID | 空 |
+| `RERANK_REQUIRED` | `true` 时重排失败即报错；`false` 时降级为原召回顺序 | `false` |
+| `RETRIEVAL_VECTOR_TOP_K` | 向量召回条数 | `30` |
+| `RETRIEVAL_KEYWORD_TOP_K` | 关键词召回条数 | `30` |
+| `RETRIEVAL_FUSION_K` | RRF 融合常数 k | `60` |
+| `RETRIEVAL_RERANK_TOP_N` | 融合后交给重排保留的条数 | `5` |
+| `CHUNK_SIZE_TOKENS` | 切分 token 预算 | `512` |
+| `CHUNK_OVERLAP_TOKENS` | 切分重叠 token 预算 | `64` |
+| `CHUNK_MAX_RUNES` | 高级覆盖：>0 时按 rune 切分，忽略 token 预算 | `0` |
+| `CHUNK_OVERLAP_RUNES` | 高级覆盖：rune 重叠 | `0` |
 | `JWT_SECRET` | JWT 签名密钥；为空时启动生成随机密钥 | 空 |
 | `JWT_TTL_HOURS` | Token 有效期 | `72` |
 | `TASK_POLL_INTERVAL_SECONDS` | worker 轮询间隔 | `2` |
@@ -174,7 +189,9 @@ Makefile
 
 - **未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`**：聊天接口使用本地回显客户端，仍会走检索并推送 `citations` / `delta`，但回答内容是回显提示，仅用于验证 SSE 链路。若本地 OpenAI 兼容服务无需鉴权，可把 `LLM_API_KEY` 设为任意非空值（如 `local`）。
 - **未配置 Embedding**：文档处理在 embedding 阶段失败（状态 `failed`，`error_message` 给出原因）；检索使用 PostgreSQL 全文检索 + `ILIKE` 兜底。
-- **未配置 Rerank**：跳过重排，保留检索顺序。
+- **混合检索**：向量召回与关键词召回各自独立执行（默认各 30 条），用 RRF（k=60）融合并去重，
+  再交给重排取 top 5。任一路失败只告警并使用另一路，两路都失败才报错。
+- **未配置 Rerank**：跳过重排，保留融合顺序（`RERANK_REQUIRED=true` 时视为错误）。
 - **未配置 S3**：文件写入 `STORAGE_LOCAL_DIR`（默认 `data/`）。
 - **S3 桶自动创建**：启动时先 `BucketExists`，不存在再 `MakeBucket`（幂等，可用 `S3_AUTO_CREATE_BUCKET=false` 关闭）。
   云端桶通常不允许 `CreateBucket`，创建失败只打印 Warn 并继续启动，真实错误留给首次上传暴露；
@@ -183,6 +200,8 @@ Makefile
 - **未配置 `JWT_SECRET`**：启动时生成随机密钥并打印警告，重启后旧 Token 失效。
 - **关键词检索**：查询词之间是 OR 语义（`to_tsquery` 用 `|` 连接）并保留 `ts_rank`，整句完整命中额外加权，
   因此「E002 逆变器过温」这类英文 + 中文的多词查询不会漏召回；无结果时用逐词 `ILIKE` 兜底。
+  注意 `simple` 分词器会把整段连续中文当作一个词，因此查询中的关键词之间最好用空格或标点分隔
+  （例如「逆变器过温 怎么处理」），真正的词级中文检索需要阶段二接入 zhparser / pg_jieba。
 - **页码**：检索结果与 citations 的 `page` 为 1 基页码；文档无页码信息（如 Markdown）时返回 `null`，不再返回 0。
 
 ## 对话模型 API 风格（chat / responses）
@@ -221,6 +240,18 @@ Makefile
 
 完整请求/响应、状态码、SSE 事件定义见 [docs/api-contract.md](docs/api-contract.md)。
 
+## 检索评估
+
+```bash
+make build-eval
+./bin/eval --base-url http://localhost:8080 --token "$TOKEN" \
+  --kb-id <knowledge-base-id> --dataset scripts/eval/sample_dataset.jsonl --top-k 10
+```
+
+或 `make eval KB_ID=... TOKEN=...`。测试集为 JSONL（`question`、`expected_document_ids`、
+可选 `expected_chunk_ids`），输出 Recall@K、MRR、nDCG@10。示例数据见
+[scripts/eval](scripts/eval/README.md)。
+
 ## 数据库迁移
 
 - 迁移文件位于 `migrations/`，命名 `<版本>_<描述>.up.sql` / `.down.sql`。
@@ -231,7 +262,11 @@ Makefile
   psql "$DATABASE_URL" -f migrations/0001_init.down.sql
   ```
 
-- 向量维度（1536）写在 `migrations/0001_init.up.sql` 与 `EMBEDDING_DIM` 中。**更换 Embedding 模型时必须同步调整维度并重建 HNSW 索引。**
+- 向量维度写在迁移与 `EMBEDDING_DIM` 中：`0001` 为 1536，`0002_embedding_dim_1024` 切换为 BGE-M3 的 1024。
+  **更换 Embedding 模型时必须新增迁移同步维度、清空旧向量并重建 HNSW 索引，然后再重新向量化。**
+- `0002` 会清空 `document_chunks` 并把所有文档置回 `pending` 重新入队（旧向量维度不兼容，无法复用）；
+  down 迁移会改回 1536 并同样清空向量，执行前请确认可以重新处理文档。
+- 迁移执行器只自动执行 `.up.sql`；回滚使用 `psql -f migrations/<版本>.down.sql`。
 
 ## 测试与质量
 
@@ -263,7 +298,33 @@ docker run --rm -p 8080:8080 \
   ai-knowledge-server:dev
 ```
 
-镜像内包含 `api`、`worker`、`migrate` 三个可执行文件，worker 用 `docker run ... worker` 覆盖 entrypoint 启动。
+镜像内包含 `api`、`worker`、`migrate`、`eval` 四个可执行文件，worker 用 `docker run ... worker` 覆盖 entrypoint 启动。
+
+## 本地模型（Xinference）
+
+第一版规划使用本地 BGE-M3（embedding）+ BGE-Reranker-v2-M3（rerank），由 Xinference 统一提供
+OpenAI 兼容 HTTP 接口；对话模型仍可使用远程 deepseek-flash。
+
+| 能力 | 配置 | 说明 |
+| --- | --- | --- |
+| Embedding | `EMBEDDING_BASE_URL=http://xinference:9997/v1`、`EMBEDDING_MODEL=<模型 UID>` | 调用 `/v1/embeddings`，与 OpenAI 协议一致 |
+| Rerank | `RERANK_BASE_URL=http://xinference:9997/v1`、`RERANK_MODEL=<模型 UID>` | 调用 `/v1/rerank`，返回 `results[].index/relevance_score` |
+| LLM | `LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` | 仍为远程 deepseek-flash，`LLM_API_STYLE` 选 `chat` 或 `responses` |
+
+要点：
+
+- **模型 UID**：Xinference 启动模型后返回的 `model` 字段即 UID，填入 `EMBEDDING_MODEL` / `RERANK_MODEL`。
+  `base_url` 必须带 `/v1` 前缀。
+- **维度校验**：embedding 返回的维度必须严格等于 `EMBEDDING_DIM`（BGE-M3 为 1024），
+  不匹配会直接报错，不会截断或补零。启动时还会比对 `document_chunks.embedding` 的实际维度，
+  不一致会打印 `向量维度不一致...` 的 Error 日志。
+- **换模型必须重新向量化**：不同模型的向量不可混用。更换 embedding 模型（或维度）时，
+  需要新增迁移把 `embedding` 改为新维度、清空旧向量并把文档置回 `pending`（参考
+  `migrations/0002_embedding_dim_1024.up.sql`），由 worker 重新解析与向量化。
+- **维度不一致的表现**：写入时报 `dimension mismatch`，检索因列维度不符而失败；
+  处理方式要么执行新维度迁移，要么把 `EMBEDDING_DIM` 改回与数据库列一致。
+- **降级**：未配置 `RERANK_BASE_URL` 或重排失败时默认降级为融合顺序；
+  设置 `RERANK_REQUIRED=true` 可改为直接报错。
 
 ## 当前实现边界与 TODO
 
@@ -273,16 +334,20 @@ docker run --rm -p 8080:8080 \
 - 知识库/文档/会话 CRUD（真实 DB）
 - 文档上传到对象存储 + `document_tasks` 入队
 - worker 轮询任务、parser 调用、递归切分、embedding 入库、状态流转
+- 混合检索：向量 + 关键词各自召回，RRF 融合去重，再重排取 top N
 - pgvector 余弦相似度检索 + PostgreSQL 全文检索（OR 召回 + `ts_rank` + 整句加权）+ 逐词 `ILIKE` 兜底
-- rerank、LLM 流式适配器与本地回显降级
+- embedding（批量/重试/维度校验）与 rerank（topN/可配置降级）适配器，兼容 Xinference
+- LLM 流式适配器（chat / responses 两种协议）与本地回显降级
+- token 预算切分（CJK 感知近似）、1024 维迁移与启动维度自检
+- 检索评估命令 `cmd/eval`（Recall@K / MRR / nDCG@10）
 - SSE：`citations` -> `delta` -> `done` / `error`
 - 迁移、Dockerfile、Makefile、CI、契约文档
 
 TODO / 已知限制：
 
-1. **混合检索融合**：当前向量命中直接返回，否则关键词；阶段二按 RRF 或权重融合两路结果。
-2. **中文全文检索**：已用 OR 语义避免多词漏召回，但分词仍使用 `simple`（整段中文是一个 lexeme）。
-   阶段二切换 zhparser / pg_jieba 并调整 GIN 索引，才能做真正的词级中文检索。
+1. **中文全文检索**：已用 OR 语义避免多词漏召回，但分词仍使用 `simple`（整段中文是一个 lexeme），
+   查询中的关键词最好用空格/标点分隔。阶段二切换 zhparser / pg_jieba 并调整 GIN 索引。
+2. **融合权重**：当前 RRF 两路等权（k=60），阶段二可引入向量/关键词权重与业务调参。
 3. **成员权限**：目前写操作仅限所有者，成员仅有读权限；后续补充 `admin` 角色。
 4. **任务可靠性**：失败最多重试 3 次，无退避/死信队列；建议引入退避与监控指标。
 5. **分页**：列表接口暂未分页，数据量增大后需补充 `limit` / `offset`。
