@@ -76,11 +76,11 @@ func (s *Service) VectorSearch(ctx context.Context, kbID uuid.UUID, query string
 	if s.embedder == nil || !s.embedder.Configured() {
 		return nil, embedding.ErrNotConfigured
 	}
-	vectors, err := s.embedder.Embed(ctx, []string{query})
+	vector, err := s.embedder.EmbedQuery(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("retrieval: embed query: %w", err)
 	}
-	if len(vectors) != 1 || len(vectors[0]) == 0 {
+	if len(vector) == 0 {
 		return nil, fmt.Errorf("retrieval: empty query embedding")
 	}
 
@@ -99,7 +99,7 @@ WHERE c.knowledge_base_id = ?
   AND d.status = ?
 ORDER BY c.embedding <=> ?
 LIMIT ?`,
-		pgvector.NewVector(vectors[0]), kbID, "ready", pgvector.NewVector(vectors[0]), topK).
+		pgvector.NewVector(vector), kbID, "ready", pgvector.NewVector(vector), topK).
 		Scan(&results).Error
 	if err != nil {
 		return nil, fmt.Errorf("retrieval: vector search: %w", err)

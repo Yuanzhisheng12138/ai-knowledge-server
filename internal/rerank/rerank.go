@@ -18,15 +18,17 @@ import (
 // ErrNotConfigured 表示未配置 Rerank 服务。
 var ErrNotConfigured = errors.New("rerank: service is not configured (set RERANK_BASE_URL)")
 
-// Result 是重排序后的文档索引与分数。
-type Result struct {
+// RerankResult 是重排序后的文档索引与分数。Index 指向传入 documents 的下标。
+type RerankResult struct {
 	Index int
 	Score float64
 }
 
 // Reranker 对候选文本重新打分。
+//
+// topN 为期望返回的结果数；<=0 时返回全部。返回结果按分数降序。
 type Reranker interface {
-	Rerank(ctx context.Context, query string, documents []string) ([]Result, error)
+	Rerank(ctx context.Context, query string, documents []string, topN int) ([]RerankResult, error)
 	Configured() bool
 	Model() string
 }
@@ -72,20 +74,23 @@ type rerankResponse struct {
 	} `json:"error"`
 }
 
-// Rerank 返回按相关性降序排列的结果。
-func (r *OpenAIReranker) Rerank(ctx context.Context, query string, documents []string) ([]Result, error) {
+// Rerank 返回按相关性降序排列的结果，最多返回 topN 条。
+func (r *OpenAIReranker) Rerank(ctx context.Context, query string, documents []string, topN int) ([]RerankResult, error) {
 	if !r.Configured() {
 		return nil, ErrNotConfigured
 	}
 	if len(documents) == 0 {
 		return nil, nil
 	}
+	if topN <= 0 || topN > len(documents) {
+		topN = len(documents)
+	}
 
 	body, err := json.Marshal(rerankRequest{
 		Model:     r.model,
 		Query:     query,
 		Documents: documents,
-		TopN:      len(documents),
+		TopN:      topN,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("rerank: encode request: %w", err)
@@ -119,13 +124,17 @@ func (r *OpenAIReranker) Rerank(ctx context.Context, query string, documents []s
 		return nil, fmt.Errorf("rerank: upstream error: %s", parsed.Error.Message)
 	}
 
-	results := make([]Result, 0, len(parsed.Results))
+	results := make([]RerankResult, 0, len(parsed.Results))
 	for _, item := range parsed.Results {
+		// 越界索引直接丢弃，避免调用方拿到非法下标。
 		if item.Index < 0 || item.Index >= len(documents) {
 			continue
 		}
-		results = append(results, Result{Index: item.Index, Score: item.RelevanceScore})
+		results = append(results, RerankResult{Index: item.Index, Score: item.RelevanceScore})
 	}
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Score > results[j].Score })
+	if len(results) > topN {
+		results = results[:topN]
+	}
 	return results, nil
 }

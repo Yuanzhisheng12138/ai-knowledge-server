@@ -53,12 +53,20 @@ embedding:
   model: ""
   # 向量维度必须与实际 Embedding 模型一致，并与迁移中的 vector(N) 保持一致
   dim: 1536
+  # 单次请求文本条数（默认 8）
+  batch_size: 8
+  # 失败重试次数（默认 2；仅网络错误/5xx/429 重试）
+  max_retries: 2
+  # 写入 document_chunks.embedding_version，便于追踪模型版本
+  version: ""
   timeout_seconds: 30
 
 rerank:
   base_url: ""
   api_key: ""
   model: ""
+  # true：重排失败直接返回错误；false（默认）：降级为原召回顺序
+  required: false
   timeout_seconds: 30
 
 jwt:

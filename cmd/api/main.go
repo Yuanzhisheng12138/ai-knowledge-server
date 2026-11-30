@@ -99,7 +99,10 @@ func main() {
 	docService := document.NewService(gormDB, store, kbService, document.DefaultMaxUploadBytes)
 	chatService := chat.NewService(gormDB, kbService)
 	retrievalService := retrieval.NewService(gormDB, embedder, log)
-	ragService := rag.NewService(retrievalService, reranker, chatClient, log)
+	ragService := rag.NewService(retrievalService, reranker, chatClient, rag.Config{
+		RerankTopN:     5,
+		RerankRequired: cfg.Rerank.Required,
+	}, log)
 
 	router := api.NewRouter(api.Deps{
 		Config:    cfg,

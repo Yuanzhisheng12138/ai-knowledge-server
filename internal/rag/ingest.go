@@ -20,8 +20,6 @@ import (
 	"gorm.io/gorm"
 )
 
-const embeddingBatchSize = 32
-
 // Ingester 负责文档的解析、切分、向量化与落库。
 type Ingester struct {
 	db       *gorm.DB
@@ -159,29 +157,23 @@ func (i *Ingester) parse(ctx context.Context, doc *model.Document) (*document.Pa
 	return i.parser.Parse(ctx, doc.Filename, rc)
 }
 
+// embedAll 调用 embedding 适配器（批大小与重试由适配器内部处理）并校验维度。
 func (i *Ingester) embedAll(ctx context.Context, planned []plannedChunk) ([][]float32, error) {
-	vectors := make([][]float32, 0, len(planned))
-	for start := 0; start < len(planned); start += embeddingBatchSize {
-		end := start + embeddingBatchSize
-		if end > len(planned) {
-			end = len(planned)
-		}
-		texts := make([]string, 0, end-start)
-		for _, p := range planned[start:end] {
-			texts = append(texts, p.Text)
-		}
-		batch, err := i.embedder.Embed(ctx, texts)
-		if err != nil {
-			return nil, fmt.Errorf("embed chunks %d-%d: %w", start, end-1, err)
-		}
-		if len(batch) != len(texts) {
-			return nil, fmt.Errorf("embedding returned %d vectors for %d texts", len(batch), len(texts))
-		}
-		for _, v := range batch {
-			if i.dim > 0 && len(v) != i.dim {
-				return nil, fmt.Errorf("embedding dimension mismatch: got %d, want %d (check EMBEDDING_DIM)", len(v), i.dim)
-			}
-			vectors = append(vectors, v)
+	texts := make([]string, 0, len(planned))
+	for _, p := range planned {
+		texts = append(texts, p.Text)
+	}
+
+	vectors, err := i.embedder.EmbedDocuments(ctx, texts)
+	if err != nil {
+		return nil, fmt.Errorf("embed %d chunks: %w", len(texts), err)
+	}
+	if len(vectors) != len(texts) {
+		return nil, fmt.Errorf("embedding returned %d vectors for %d texts", len(vectors), len(texts))
+	}
+	for idx, v := range vectors {
+		if i.dim > 0 && len(v) != i.dim {
+			return nil, fmt.Errorf("embedding dimension mismatch at chunk %d: got %d, want %d (check EMBEDDING_DIM)", idx, len(v), i.dim)
 		}
 	}
 	return vectors, nil

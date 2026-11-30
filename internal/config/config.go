@@ -147,18 +147,27 @@ type LLMConfig struct {
 }
 
 type EmbeddingConfig struct {
-	BaseURL        string `yaml:"base_url"`
-	APIKey         string `yaml:"api_key"`
-	Model          string `yaml:"model"`
-	Dim            int    `yaml:"dim"`
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	// Dim 是向量维度，必须与模型输出和数据库列 vector(N) 完全一致。
+	Dim int `yaml:"dim"`
+	// BatchSize 是单次请求的文本条数（默认 8）。
+	BatchSize int `yaml:"batch_size"`
+	// MaxRetries 是失败重试次数（默认 2，仅对网络错误/5xx/429 重试）。
+	MaxRetries int `yaml:"max_retries"`
+	// Version 写入 document_chunks.embedding_version，便于追踪模型版本。
+	Version        string `yaml:"version"`
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
 type RerankConfig struct {
-	BaseURL        string `yaml:"base_url"`
-	APIKey         string `yaml:"api_key"`
-	Model          string `yaml:"model"`
-	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	// Required 为 true 时重排失败即返回错误；默认 false 时降级为原召回顺序。
+	Required       bool `yaml:"required"`
+	TimeoutSeconds int  `yaml:"timeout_seconds"`
 }
 
 type JWTConfig struct {
@@ -185,6 +194,8 @@ func Default() *Config {
 		LLM:     LLMConfig{APIStyle: LLMAPIStyleChat, TimeoutSeconds: 120},
 		Embedding: EmbeddingConfig{
 			Dim:            1536,
+			BatchSize:      8,
+			MaxRetries:     2,
 			TimeoutSeconds: 30,
 		},
 		Rerank: RerankConfig{TimeoutSeconds: 30},
@@ -366,11 +377,21 @@ func applyEnv(c *Config) {
 	setString(&c.Embedding.APIKey, "EMBEDDING_API_KEY")
 	setString(&c.Embedding.Model, "EMBEDDING_MODEL")
 	setInt(&c.Embedding.Dim, "EMBEDDING_DIM")
+	setInt(&c.Embedding.BatchSize, "EMBEDDING_BATCH_SIZE")
+	setInt(&c.Embedding.MaxRetries, "EMBEDDING_MAX_RETRIES")
+	setString(&c.Embedding.Version, "EMBEDDING_VERSION")
 	setInt(&c.Embedding.TimeoutSeconds, "EMBEDDING_TIMEOUT_SECONDS")
 
 	setString(&c.Rerank.BaseURL, "RERANK_BASE_URL")
 	setString(&c.Rerank.APIKey, "RERANK_API_KEY")
 	setString(&c.Rerank.Model, "RERANK_MODEL")
+	if v, ok := os.LookupEnv("RERANK_REQUIRED"); ok {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			if b, err := strconv.ParseBool(trimmed); err == nil {
+				c.Rerank.Required = b
+			}
+		}
+	}
 	setInt(&c.Rerank.TimeoutSeconds, "RERANK_TIMEOUT_SECONDS")
 
 	setString(&c.JWT.Secret, "JWT_SECRET")

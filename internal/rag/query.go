@@ -53,17 +53,34 @@ type deltaEvent struct {
 	Content string `json:"content"`
 }
 
+// Config 是问答编排配置。
+type Config struct {
+	// RerankTopN 是重排后保留的候选数（默认 5）。
+	RerankTopN int
+	// RerankRequired 为 true 时重排失败直接报错；false 时降级为原召回顺序。
+	RerankRequired bool
+}
+
+// Retriever 是检索依赖（便于测试替换）。
+type Retriever interface {
+	Search(ctx context.Context, kbID uuid.UUID, query string, topK int) ([]retrieval.Result, error)
+}
+
 // Service 编排检索、重排与模型生成。
 type Service struct {
-	retriever *retrieval.Service
+	retriever Retriever
 	reranker  rerank.Reranker
 	llm       llm.Client
+	cfg       Config
 	log       zerolog.Logger
 }
 
 // NewService 创建问答编排服务。
-func NewService(retriever *retrieval.Service, reranker rerank.Reranker, llmClient llm.Client, log zerolog.Logger) *Service {
-	return &Service{retriever: retriever, reranker: reranker, llm: llmClient, log: log}
+func NewService(retriever Retriever, reranker rerank.Reranker, llmClient llm.Client, cfg Config, log zerolog.Logger) *Service {
+	if cfg.RerankTopN <= 0 {
+		cfg.RerankTopN = 5
+	}
+	return &Service{retriever: retriever, reranker: reranker, llm: llmClient, cfg: cfg, log: log}
 }
 
 // Stream 执行检索与流式生成，先推送 citations 事件，再逐段推送 delta 事件。
@@ -77,7 +94,10 @@ func (s *Service) Stream(ctx context.Context, q Query, emit Emitter) (*Answer, e
 		return nil, fmt.Errorf("rag: retrieve: %w", err)
 	}
 
-	results = s.rerank(ctx, q.Question, results)
+	results, err = s.rerank(ctx, q.Question, results)
+	if err != nil {
+		return nil, err
+	}
 	if len(results) > maxContextCitations {
 		results = results[:maxContextCitations]
 	}
@@ -110,22 +130,33 @@ func (s *Service) Stream(ctx context.Context, q Query, emit Emitter) (*Answer, e
 	return &Answer{Content: answer.String(), Citations: citations}, nil
 }
 
-func (s *Service) rerank(ctx context.Context, question string, results []retrieval.Result) []retrieval.Result {
-	if s.reranker == nil || !s.reranker.Configured() || len(results) <= 1 {
-		return results
+// rerank 对召回结果重排，返回最多 RerankTopN 条。
+// 未配置或调用失败时：RERANK_REQUIRED=false 降级为原顺序，true 返回错误。
+func (s *Service) rerank(ctx context.Context, question string, results []retrieval.Result) ([]retrieval.Result, error) {
+	if len(results) <= 1 {
+		return results, nil
+	}
+	if s.reranker == nil || !s.reranker.Configured() {
+		if s.cfg.RerankRequired {
+			return nil, fmt.Errorf("rag: RERANK_REQUIRED=true but RERANK_BASE_URL is not configured")
+		}
+		return results, nil
 	}
 
 	texts := make([]string, 0, len(results))
 	for _, r := range results {
 		texts = append(texts, r.Content)
 	}
-	ranked, err := s.reranker.Rerank(ctx, question, texts)
+	ranked, err := s.reranker.Rerank(ctx, question, texts, s.cfg.RerankTopN)
 	if err != nil {
+		if s.cfg.RerankRequired {
+			return nil, fmt.Errorf("rag: rerank failed (RERANK_REQUIRED=true): %w", err)
+		}
 		s.log.Warn().Err(err).Msg("rerank failed, keeping retrieval order")
-		return results
+		return results, nil
 	}
 	if len(ranked) == 0 {
-		return results
+		return results, nil
 	}
 
 	out := make([]retrieval.Result, 0, len(ranked))
@@ -138,9 +169,13 @@ func (s *Service) rerank(ctx context.Context, question string, results []retriev
 		out = append(out, result)
 	}
 	if len(out) == 0 {
-		return results
+		return results, nil
 	}
-	return out
+	// 防御性截断：即使重排服务不遵守 top_n，也只保留配置的条数。
+	if s.cfg.RerankTopN > 0 && len(out) > s.cfg.RerankTopN {
+		out = out[:s.cfg.RerankTopN]
+	}
+	return out, nil
 }
 
 func buildMessages(history []llm.Message, question string, results []retrieval.Result) []llm.Message {
