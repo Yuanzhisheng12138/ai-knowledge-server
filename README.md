@@ -155,6 +155,7 @@ Makefile
 | `LLM_BASE_URL` | LLM OpenAI 兼容地址（含 `/v1`） | 空 |
 | `LLM_API_KEY` | LLM 密钥 | 空 |
 | `LLM_MODEL` | LLM 模型名 | 空 |
+| `LLM_API_STYLE` | 对话协议：`chat`（`/chat/completions`）或 `responses`（`/responses`），大小写不敏感 | `chat` |
 | `EMBEDDING_BASE_URL` | Embedding 地址（含 `/v1`） | 空 |
 | `EMBEDDING_API_KEY` | Embedding 密钥 | 空 |
 | `EMBEDDING_MODEL` | Embedding 模型名 | 空 |
@@ -179,6 +180,24 @@ Makefile
 - **关键词检索**：查询词之间是 OR 语义（`to_tsquery` 用 `|` 连接）并保留 `ts_rank`，整句完整命中额外加权，
   因此「E002 逆变器过温」这类英文 + 中文的多词查询不会漏召回；无结果时用逐词 `ILIKE` 兜底。
 - **页码**：检索结果与 citations 的 `page` 为 1 基页码；文档无页码信息（如 Markdown）时返回 `null`，不再返回 0。
+
+## 对话模型 API 风格（chat / responses）
+
+服务端支持两种 OpenAI 兼容的对话协议，通过 `LLM_API_STYLE`（或 YAML 的 `llm.api_style`）切换：
+
+| 取值 | 端点 | 适用场景 |
+| --- | --- | --- |
+| `chat`（默认） | `POST {LLM_BASE_URL}/chat/completions` | 绝大多数 OpenAI 兼容网关 |
+| `responses` | `POST {LLM_BASE_URL}/responses` | OpenAI Responses API 风格的端点（如部分 deepseek-flash 网关） |
+
+- `LLM_BASE_URL` 仍需包含版本前缀（如 `https://gateway.example.com/v1`），两种风格共用。
+- `responses` 风格下：系统消息映射为 `instructions`，其余消息作为 `input` 数组；
+  非流式从 `output[].content[]` 中 `type == "output_text"` 的文本拼接回答；
+  流式解析 SSE，只处理 `response.output_text.delta`，以 `response.completed` 结束，
+  `response.failed` 与 `event: error` 转为错误，其余中间事件忽略。
+- **Responses API 不提供 embeddings**：向量化仍走 `EMBEDDING_*`（`/embeddings`），需要单独配置。
+- 若网关同时暴露 `/chat/completions`，无需切换，保持默认 `chat` 即可。
+- 非法 `LLM_API_STYLE` 会在启动加载配置时直接报错，而不是静默降级。
 
 ## API 摘要
 

@@ -176,3 +176,59 @@ s3:
 		t.Fatal("explicit use_ssl=false should override https scheme")
 	}
 }
+
+func TestLLMAPIStyleDefaultAndNormalization(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/test")
+	t.Setenv("LLM_API_STYLE", "")
+
+	cfg, err := Load(t.TempDir() + "/missing.yaml")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.LLM.APIStyle != LLMAPIStyleChat {
+		t.Fatalf("default api style = %q, want %q", cfg.LLM.APIStyle, LLMAPIStyleChat)
+	}
+
+	t.Setenv("LLM_API_STYLE", "  RESPONSES ")
+	cfg, err = Load(t.TempDir() + "/missing.yaml")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.LLM.APIStyle != LLMAPIStyleResponses {
+		t.Fatalf("api style = %q, want %q", cfg.LLM.APIStyle, LLMAPIStyleResponses)
+	}
+}
+
+func TestLoadRejectsInvalidLLMAPIStyle(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/test")
+	t.Setenv("LLM_API_STYLE", "grpc")
+
+	_, err := Load(t.TempDir() + "/missing.yaml")
+	if err == nil || !strings.Contains(err.Error(), "invalid LLM_API_STYLE") {
+		t.Fatalf("err = %v, want invalid LLM_API_STYLE", err)
+	}
+}
+
+func TestLoadLLMAPIStyleFromYAML(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/config.yaml"
+	content := []byte(`
+database:
+  url: postgres://test:test@localhost:5432/test
+llm:
+  base_url: http://llm.local/v1
+  api_style: responses
+`)
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("LLM_API_STYLE", "")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.LLM.APIStyle != LLMAPIStyleResponses {
+		t.Fatalf("api style = %q, want %q", cfg.LLM.APIStyle, LLMAPIStyleResponses)
+	}
+}

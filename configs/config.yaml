@@ -41,6 +41,8 @@ llm:
   base_url: ""
   api_key: ""
   model: ""
+  # 对话协议：chat -> /chat/completions；responses -> /responses（OpenAI Responses API 风格）
+  api_style: "chat"
   timeout_seconds: 120
 
 embedding:

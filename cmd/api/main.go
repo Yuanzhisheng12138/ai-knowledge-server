@@ -68,13 +68,18 @@ func main() {
 	embedder := embedding.NewOpenAIEmbedder(cfg.Embedding, &http.Client{Timeout: cfg.EmbeddingTimeout()})
 	reranker := rerank.NewOpenAI(cfg.Rerank, &http.Client{Timeout: cfg.RerankTimeout()})
 
+	llmHTTPClient := &http.Client{Timeout: cfg.LLMTimeout()}
 	var chatClient llm.Client
-	openaiClient := llm.NewOpenAI(cfg.LLM, &http.Client{Timeout: cfg.LLMTimeout()})
-	if cfg.LLM.BaseURL != "" && cfg.LLM.APIKey != "" {
-		chatClient = openaiClient
-	} else {
+	switch {
+	case cfg.LLM.BaseURL == "" || cfg.LLM.APIKey == "":
 		log.Warn().Msg("LLM_BASE_URL or LLM_API_KEY is empty, chat will use local echo fallback")
 		chatClient = llm.NewEcho()
+	case cfg.LLM.APIStyle == config.LLMAPIStyleResponses:
+		log.Info().Str("api_style", config.LLMAPIStyleResponses).Msg("using OpenAI Responses API")
+		chatClient = llm.NewResponses(cfg.LLM, llmHTTPClient)
+	default:
+		log.Info().Str("api_style", config.LLMAPIStyleChat).Msg("using OpenAI chat completions API")
+		chatClient = llm.NewOpenAI(cfg.LLM, llmHTTPClient)
 	}
 
 	if !parser.Configured() {

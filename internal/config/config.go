@@ -129,10 +129,18 @@ type ParserConfig struct {
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
+// LLM API 协议风格。
+const (
+	LLMAPIStyleChat      = "chat"
+	LLMAPIStyleResponses = "responses"
+)
+
 type LLMConfig struct {
-	BaseURL        string `yaml:"base_url"`
-	APIKey         string `yaml:"api_key"`
-	Model          string `yaml:"model"`
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	// APIStyle 选择对话协议：chat（/chat/completions）或 responses（/responses）。
+	APIStyle       string `yaml:"api_style"`
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
@@ -171,7 +179,7 @@ func Default() *Config {
 		},
 		Storage: StorageConfig{LocalDir: "data"},
 		Parser:  ParserConfig{BaseURL: "http://localhost:8090", TimeoutSeconds: 120},
-		LLM:     LLMConfig{TimeoutSeconds: 120},
+		LLM:     LLMConfig{APIStyle: LLMAPIStyleChat, TimeoutSeconds: 120},
 		Embedding: EmbeddingConfig{
 			Dim:            1536,
 			TimeoutSeconds: 30,
@@ -210,6 +218,10 @@ func Load(path string) (*Config, error) {
 
 	applyEnv(cfg)
 
+	if err := normalizeLLMAPIStyle(cfg); err != nil {
+		return nil, err
+	}
+
 	if cfg.JWT.Secret == "" {
 		secret, err := randomSecret()
 		if err != nil {
@@ -223,6 +235,21 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// normalizeLLMAPIStyle 统一大小写并校验协议取值。
+func normalizeLLMAPIStyle(c *Config) error {
+	style := strings.ToLower(strings.TrimSpace(c.LLM.APIStyle))
+	if style == "" {
+		style = LLMAPIStyleChat
+	}
+	switch style {
+	case LLMAPIStyleChat, LLMAPIStyleResponses:
+		c.LLM.APIStyle = style
+		return nil
+	default:
+		return fmt.Errorf("invalid LLM_API_STYLE %q: must be one of %q or %q", c.LLM.APIStyle, LLMAPIStyleChat, LLMAPIStyleResponses)
+	}
 }
 
 // Validate 校验关键配置项。
@@ -240,6 +267,11 @@ func (c *Config) Validate() error {
 		if _, _, err := c.S3.NormalizeEndpoint(); err != nil {
 			return fmt.Errorf("invalid S3_ENDPOINT: %w", err)
 		}
+	}
+	switch c.LLM.APIStyle {
+	case "", LLMAPIStyleChat, LLMAPIStyleResponses:
+	default:
+		return fmt.Errorf("invalid LLM_API_STYLE %q: must be one of %q or %q", c.LLM.APIStyle, LLMAPIStyleChat, LLMAPIStyleResponses)
 	}
 	return nil
 }
@@ -317,6 +349,7 @@ func applyEnv(c *Config) {
 	setString(&c.LLM.BaseURL, "LLM_BASE_URL")
 	setString(&c.LLM.APIKey, "LLM_API_KEY")
 	setString(&c.LLM.Model, "LLM_MODEL")
+	setString(&c.LLM.APIStyle, "LLM_API_STYLE")
 	setInt(&c.LLM.TimeoutSeconds, "LLM_TIMEOUT_SECONDS")
 
 	setString(&c.Embedding.BaseURL, "EMBEDDING_BASE_URL")
@@ -338,10 +371,18 @@ func applyEnv(c *Config) {
 	setInt(&c.Task.PollIntervalSeconds, "TASK_POLL_INTERVAL_SECONDS")
 }
 
+// setString 用非空环境变量覆盖配置；空值视为未设置，避免 .env 中的空占位符
+// 意外清空 YAML 配置。
 func setString(dst *string, key string) {
-	if v, ok := os.LookupEnv(key); ok {
-		*dst = strings.TrimSpace(v)
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
 	}
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return
+	}
+	*dst = trimmed
 }
 
 func setInt(dst *int, key string) {
