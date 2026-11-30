@@ -176,6 +176,9 @@ Makefile
 - **未配置 S3**：文件写入 `STORAGE_LOCAL_DIR`（默认 `data/`）。
 - **S3_ENDPOINT 写法**：同时接受 `minio:9000`、`http://minio:9000`、`https://minio:9000`；路径与尾部斜杠会被忽略，scheme 用于推断 TLS，显式 `S3_USE_SSL` 优先。
 - **未配置 `JWT_SECRET`**：启动时生成随机密钥并打印警告，重启后旧 Token 失效。
+- **关键词检索**：查询词之间是 OR 语义（`to_tsquery` 用 `|` 连接）并保留 `ts_rank`，整句完整命中额外加权，
+  因此「E002 逆变器过温」这类英文 + 中文的多词查询不会漏召回；无结果时用逐词 `ILIKE` 兜底。
+- **页码**：检索结果与 citations 的 `page` 为 1 基页码；文档无页码信息（如 Markdown）时返回 `null`，不再返回 0。
 
 ## API 摘要
 
@@ -215,7 +218,17 @@ go vet ./...
 go test ./...
 ```
 
-单元测试不依赖 PostgreSQL（目前覆盖 `internal/chunk` 的切分行为）。CI 见 `.github/workflows/ci.yml`。
+单元测试不依赖 PostgreSQL，可在无数据库、无网络的环境运行。CI 见 `.github/workflows/ci.yml`。
+
+关键词检索的真实验证使用集成测试（需要已执行迁移的 PostgreSQL，测试在事务内写入并回滚）：
+
+```bash
+TEST_DATABASE_URL='postgres://ai_knowledge:password@127.0.0.1:5432/ai_knowledge?sslmode=disable' \
+  go test ./internal/retrieval -run Integration -v -count=1
+```
+
+断言覆盖：`逆变器过温`、`E002`、`E002 逆变器过温`（英文 + 中文 OR 召回）、
+`E001 电池组过压怎么处理`，以及无页码 chunk 的 `page` 为 `nil`、有页码 chunk 的 `page` 保持 1 基。
 
 ## Docker
 
@@ -237,7 +250,7 @@ docker run --rm -p 8080:8080 \
 - 知识库/文档/会话 CRUD（真实 DB）
 - 文档上传到对象存储 + `document_tasks` 入队
 - worker 轮询任务、parser 调用、递归切分、embedding 入库、状态流转
-- pgvector 余弦相似度检索 + PostgreSQL 全文检索 + `ILIKE` 兜底
+- pgvector 余弦相似度检索 + PostgreSQL 全文检索（OR 召回 + `ts_rank` + 整句加权）+ 逐词 `ILIKE` 兜底
 - rerank、LLM 流式适配器与本地回显降级
 - SSE：`citations` -> `delta` -> `done` / `error`
 - 迁移、Dockerfile、Makefile、CI、契约文档
@@ -245,7 +258,8 @@ docker run --rm -p 8080:8080 \
 TODO / 已知限制：
 
 1. **混合检索融合**：当前向量命中直接返回，否则关键词；阶段二按 RRF 或权重融合两路结果。
-2. **中文全文检索**：使用 `simple` 配置，建议切换 zhparser / pg_jieba 并调整 GIN 索引。
+2. **中文全文检索**：已用 OR 语义避免多词漏召回，但分词仍使用 `simple`（整段中文是一个 lexeme）。
+   阶段二切换 zhparser / pg_jieba 并调整 GIN 索引，才能做真正的词级中文检索。
 3. **成员权限**：目前写操作仅限所有者，成员仅有读权限；后续补充 `admin` 角色。
 4. **任务可靠性**：失败最多重试 3 次，无退避/死信队列；建议引入退避与监控指标。
 5. **分页**：列表接口暂未分页，数据量增大后需补充 `limit` / `offset`。

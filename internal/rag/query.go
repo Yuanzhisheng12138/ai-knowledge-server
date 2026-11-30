@@ -23,9 +23,10 @@ type Citation struct {
 	DocumentID   uuid.UUID `json:"document_id"`
 	DocumentName string    `json:"document_name"`
 	ChunkID      uuid.UUID `json:"chunk_id"`
-	Page         int       `json:"page"`
-	Snippet      string    `json:"snippet"`
-	Score        float64   `json:"score"`
+	// Page 为 1 基页码；无页码信息时为 nil（JSON null）。
+	Page    *int    `json:"page"`
+	Snippet string  `json:"snippet"`
+	Score   float64 `json:"score"`
 }
 
 // Query 是一次问答请求。
@@ -158,7 +159,11 @@ func buildMessages(history []llm.Message, question string, results []retrieval.R
 				break
 			}
 			total += n
-			fmt.Fprintf(&b, "\n[%d] 文档：%s（第 %d 页）\n%s", idx+1, r.DocumentName, r.Page, snippet)
+			page := ""
+			if r.Page != nil && *r.Page > 0 {
+				page = fmt.Sprintf("（第 %d 页）", *r.Page)
+			}
+			fmt.Fprintf(&b, "\n[%d] 文档：%s%s\n%s", idx+1, r.DocumentName, page, snippet)
 		}
 		system += b.String()
 	}

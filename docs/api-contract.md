@@ -200,6 +200,9 @@ pending -> parsing -> chunking -> embedding -> ready
 
 - `top_k` 省略时默认 5，最大 50。
 - 当前实现：Embedding 可用时优先 pgvector 余弦检索；向量不可用/无结果时回退全文检索，再回退 `ILIKE`。
+- 关键词检索对查询词使用 **OR** 语义并保留 `ts_rank` 排序，因此「E002 逆变器过温」这类英文 + 中文的
+  多词查询不会因为词落在不同 chunk 而漏召回；整句完整命中会获得额外权重。
+- `page` 为 **1 基页码**；文档没有页码信息（如 Markdown）时返回 `null`，前端不应展示「第 0 页」。
 
 响应 `200`：
 
@@ -213,6 +216,14 @@ pending -> parsing -> chunking -> embedding -> ready
       "page": 3,
       "content": "……",
       "score": 0.82
+    },
+    {
+      "chunk_id": "uuid",
+      "document_id": "uuid",
+      "document_name": "README.md",
+      "page": null,
+      "content": "……",
+      "score": 0.71
     }
   ]
 }
@@ -247,6 +258,8 @@ pending -> parsing -> chunking -> embedding -> ready
 响应 `200`：`{"items":[{...会话对象}]}`
 
 ### GET /chat/sessions/{id}/messages
+
+`citations[].page` 与检索接口一致：1 基页码，无页码信息时为 `null`。
 
 响应 `200`：
 
@@ -315,6 +328,7 @@ data: {"message":"...错误说明..."}
 说明：
 
 - `citations` 在生成开始前推送一次；无检索结果时 `citations` 为空数组。
+- `citations[].page` 为 1 基页码，无页码信息时为 `null`（JSON `null`，不是 0）。
 - `delta` 为增量文本，客户端按顺序拼接。
 - `done` 表示回答已持久化，`message_id` 可用于刷新消息列表。
 - 服务端会先保存用户消息再开始流式输出。

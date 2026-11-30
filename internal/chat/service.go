@@ -30,9 +30,10 @@ type Citation struct {
 	DocumentID   uuid.UUID `json:"document_id"`
 	DocumentName string    `json:"document_name"`
 	ChunkID      uuid.UUID `json:"chunk_id"`
-	Page         int       `json:"page"`
-	Snippet      string    `json:"snippet"`
-	Score        float64   `json:"score"`
+	// Page 为 1 基页码；无页码信息时为 nil（JSON null）。
+	Page    *int    `json:"page"`
+	Snippet string  `json:"snippet"`
+	Score   float64 `json:"score"`
 }
 
 // Message 是消息视图。
@@ -167,7 +168,7 @@ func (s *Service) AddAssistantMessage(ctx context.Context, convID uuid.UUID, con
 				DocumentID:   c.DocumentID,
 				ChunkID:      c.ChunkID,
 				DocumentName: c.DocumentName,
-				Page:         c.Page,
+				Page:         pageValue(c.Page),
 				Snippet:      c.Snippet,
 				Score:        c.Score,
 			}
@@ -227,12 +228,28 @@ func (s *Service) loadCitations(ctx context.Context, messages []model.Message) (
 			DocumentID:   c.DocumentID,
 			DocumentName: c.DocumentName,
 			ChunkID:      c.ChunkID,
-			Page:         c.Page,
+			Page:         pagePtr(c.Page),
 			Snippet:      c.Snippet,
 			Score:        c.Score,
 		})
 	}
 	return out, nil
+}
+
+// pagePtr 把数据库中的 0（无页码）转换为 nil，其余页码保持 1 基。
+func pagePtr(page int) *int {
+	if page <= 0 {
+		return nil
+	}
+	return &page
+}
+
+// pageValue 把 nil 页码存为数据库中的 0（无页码）。
+func pageValue(page *int) int {
+	if page == nil || *page <= 0 {
+		return 0
+	}
+	return *page
 }
 
 func toSession(c *model.Conversation) *Session {
