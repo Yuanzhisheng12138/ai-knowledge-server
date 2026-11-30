@@ -202,7 +202,7 @@ func Default() *Config {
 		Parser:  ParserConfig{BaseURL: "http://localhost:8090", TimeoutSeconds: 120},
 		LLM:     LLMConfig{APIStyle: LLMAPIStyleChat, TimeoutSeconds: 120},
 		Embedding: EmbeddingConfig{
-			Dim:            1536,
+			Dim:            1024,
 			BatchSize:      8,
 			MaxRetries:     2,
 			TimeoutSeconds: 30,

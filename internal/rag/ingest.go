@@ -20,6 +20,13 @@ import (
 	"gorm.io/gorm"
 )
 
+// EmbeddingMeta 描述写入 document_chunks 的向量来源，便于换模型后追踪。
+type EmbeddingMeta struct {
+	Model     string
+	Version   string
+	Dimension int
+}
+
 // Ingester 负责文档的解析、切分、向量化与落库。
 type Ingester struct {
 	db       *gorm.DB
@@ -27,7 +34,7 @@ type Ingester struct {
 	store    storage.Store
 	embedder embedding.Embedder
 	chunkCfg chunk.Config
-	dim      int
+	meta     EmbeddingMeta
 	log      zerolog.Logger
 }
 
@@ -38,7 +45,7 @@ func NewIngester(
 	store storage.Store,
 	embedder embedding.Embedder,
 	chunkCfg chunk.Config,
-	dim int,
+	meta EmbeddingMeta,
 	log zerolog.Logger,
 ) *Ingester {
 	return &Ingester{
@@ -47,7 +54,7 @@ func NewIngester(
 		store:    store,
 		embedder: embedder,
 		chunkCfg: chunkCfg,
-		dim:      dim,
+		meta:     meta,
 		log:      log,
 	}
 }
@@ -105,14 +112,17 @@ func (i *Ingester) Ingest(ctx context.Context, docID uuid.UUID) error {
 	chunks := make([]model.DocumentChunk, 0, len(planned))
 	for idx, p := range planned {
 		chunks = append(chunks, model.DocumentChunk{
-			ID:              uuid.New(),
-			DocumentID:      doc.ID,
-			KnowledgeBaseID: doc.KnowledgeBaseID,
-			ChunkIndex:      idx,
-			Content:         p.Text,
-			Page:            p.Page,
-			TokenCount:      utf8.RuneCountInString(p.Text) / 4,
-			Embedding:       pgvector.NewVector(vectors[idx]),
+			ID:                 uuid.New(),
+			DocumentID:         doc.ID,
+			KnowledgeBaseID:    doc.KnowledgeBaseID,
+			ChunkIndex:         idx,
+			Content:            p.Text,
+			Page:               p.Page,
+			TokenCount:         utf8.RuneCountInString(p.Text) / 4,
+			EmbeddingModel:     i.meta.Model,
+			EmbeddingVersion:   i.meta.Version,
+			EmbeddingDimension: len(vectors[idx]),
+			Embedding:          pgvector.NewVector(vectors[idx]),
 		})
 	}
 
@@ -172,8 +182,8 @@ func (i *Ingester) embedAll(ctx context.Context, planned []plannedChunk) ([][]fl
 		return nil, fmt.Errorf("embedding returned %d vectors for %d texts", len(vectors), len(texts))
 	}
 	for idx, v := range vectors {
-		if i.dim > 0 && len(v) != i.dim {
-			return nil, fmt.Errorf("embedding dimension mismatch at chunk %d: got %d, want %d (check EMBEDDING_DIM)", idx, len(v), i.dim)
+		if i.meta.Dimension > 0 && len(v) != i.meta.Dimension {
+			return nil, fmt.Errorf("embedding dimension mismatch at chunk %d: got %d, want %d (check EMBEDDING_DIM)", idx, len(v), i.meta.Dimension)
 		}
 	}
 	return vectors, nil

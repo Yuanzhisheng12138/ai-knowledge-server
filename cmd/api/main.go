@@ -25,6 +25,8 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rerank"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/storage"
+	"github.com/rs/zerolog"
+	"gorm.io/gorm"
 )
 
 func main() {
@@ -53,6 +55,8 @@ func main() {
 			log.Error().Err(err).Msg("failed to close database")
 		}
 	}()
+
+	checkEmbeddingDimension(ctx, gormDB, cfg.Embedding.Dim, log)
 
 	store, err := storage.New(cfg.S3, cfg.Storage.LocalDir)
 	if err != nil {
@@ -148,4 +152,26 @@ func main() {
 		log.Error().Err(err).Msg("graceful shutdown failed")
 	}
 	log.Info().Msg("api server stopped")
+}
+
+// checkEmbeddingDimension 对比数据库列维度与 EMBEDDING_DIM，不一致时明确报错。
+// 维度不一致会让写入与检索失败，必须迁移或修改配置，因此不能静默继续。
+func checkEmbeddingDimension(ctx context.Context, gormDB *gorm.DB, want int, log zerolog.Logger) {
+	actual, err := db.EmbeddingColumnDimension(ctx, gormDB)
+	if err != nil {
+		log.Warn().Err(err).Msg("无法读取 document_chunks.embedding 维度，跳过启动校验")
+		return
+	}
+	if actual == 0 {
+		log.Warn().Msg("未检测到 document_chunks.embedding 的向量维度，请确认已执行迁移 0002_embedding_dim_1024")
+		return
+	}
+	if actual != want {
+		log.Error().
+			Int("db_dimension", actual).
+			Int("config_dimension", want).
+			Msg("向量维度不一致：数据库列 embedding 的维度与 EMBEDDING_DIM 不同，请执行对应迁移或修改配置，否则向量写入与检索都会失败")
+		return
+	}
+	log.Info().Int("dimension", actual).Msg("向量维度校验通过")
 }

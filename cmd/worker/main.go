@@ -45,6 +45,15 @@ func main() {
 		}
 	}()
 
+	if actual, err := db.EmbeddingColumnDimension(ctx, gormDB); err != nil {
+		log.Warn().Err(err).Msg("无法读取 document_chunks.embedding 维度，跳过启动校验")
+	} else if actual > 0 && actual != cfg.Embedding.Dim {
+		log.Error().
+			Int("db_dimension", actual).
+			Int("config_dimension", cfg.Embedding.Dim).
+			Msg("向量维度不一致：数据库列 embedding 的维度与 EMBEDDING_DIM 不同，请执行对应迁移或修改配置，否则向量写入会失败")
+	}
+
 	store, err := storage.New(cfg.S3, cfg.Storage.LocalDir)
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to initialize storage")
@@ -65,7 +74,11 @@ func main() {
 		store,
 		embedder,
 		chunk.Config{MaxRunes: 800, OverlapRunes: 100, MinRunes: 80},
-		cfg.Embedding.Dim,
+		rag.EmbeddingMeta{
+			Model:     cfg.Embedding.Model,
+			Version:   cfg.Embedding.Version,
+			Dimension: cfg.Embedding.Dim,
+		},
 		log,
 	)
 
