@@ -59,6 +59,8 @@ type S3Config struct {
 	// UseSSL 为 nil 表示未显式配置，此时由 Endpoint 的 scheme 推断；
 	// 显式配置（YAML 的 use_ssl 或环境变量 S3_USE_SSL）时以显式值为准。
 	UseSSL *bool `yaml:"use_ssl"`
+	// AutoCreateBucket 为 true 时启动阶段会幂等确保桶存在（默认 true）。
+	AutoCreateBucket bool `yaml:"auto_create_bucket"`
 }
 
 // Configured 表示 S3 是否配置完成；未配置时使用本地目录回退。
@@ -178,6 +180,7 @@ func Default() *Config {
 			MaxIdleConns: 5,
 		},
 		Storage: StorageConfig{LocalDir: "data"},
+		S3:      S3Config{AutoCreateBucket: true},
 		Parser:  ParserConfig{BaseURL: "http://localhost:8090", TimeoutSeconds: 120},
 		LLM:     LLMConfig{APIStyle: LLMAPIStyleChat, TimeoutSeconds: 120},
 		Embedding: EmbeddingConfig{
@@ -339,6 +342,13 @@ func applyEnv(c *Config) {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
 			if b, err := strconv.ParseBool(trimmed); err == nil {
 				c.S3.UseSSL = &b
+			}
+		}
+	}
+	if v, ok := os.LookupEnv("S3_AUTO_CREATE_BUCKET"); ok {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			if b, err := strconv.ParseBool(trimmed); err == nil {
+				c.S3.AutoCreateBucket = b
 			}
 		}
 	}

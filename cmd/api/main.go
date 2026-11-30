@@ -60,6 +60,9 @@ func main() {
 	}
 	if cfg.S3.Configured() {
 		log.Info().Str("bucket", cfg.S3.Bucket).Msg("using S3 storage")
+		if ensurer, ok := store.(storage.BucketEnsurer); ok {
+			ensurer.EnsureBucket(ctx, log)
+		}
 	} else {
 		log.Info().Str("dir", cfg.Storage.LocalDir).Msg("S3 not configured, using local storage")
 	}

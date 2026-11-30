@@ -30,6 +30,8 @@ s3:
   # 未设置时按 endpoint 的 scheme 推断（https -> true，http/无 scheme -> false）；
   # 显式设置后以该值为准。
   # use_ssl: false
+  # 启动时幂等确保桶存在（BucketExists -> MakeBucket）；失败只告警不阻断启动。
+  auto_create_bucket: true
 
 parser:
   # Parser 服务地址（不含 /api/v1，服务端会自动追加 /api/v1/parse）

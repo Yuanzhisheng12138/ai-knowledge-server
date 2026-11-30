@@ -232,3 +232,25 @@ llm:
 		t.Fatalf("api style = %q, want %q", cfg.LLM.APIStyle, LLMAPIStyleResponses)
 	}
 }
+
+func TestS3AutoCreateBucketConfig(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/test")
+	t.Setenv("S3_AUTO_CREATE_BUCKET", "")
+
+	cfg, err := Load(t.TempDir() + "/missing.yaml")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if !cfg.S3.AutoCreateBucket {
+		t.Fatal("auto_create_bucket should default to true")
+	}
+
+	t.Setenv("S3_AUTO_CREATE_BUCKET", "false")
+	cfg, err = Load(t.TempDir() + "/missing.yaml")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.S3.AutoCreateBucket {
+		t.Fatal("auto_create_bucket should be false after env override")
+	}
+}
