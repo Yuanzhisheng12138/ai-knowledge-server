@@ -74,6 +74,15 @@ jwt:
   secret: ""
   ttl_hours: 72
 
+retrieval:
+  # 向量与关键词各自独立召回，再用 RRF 融合；任一 keyword 为空则使用默认值
+  vector_top_k: 30
+  keyword_top_k: 30
+  # RRF 公式中的常数 k
+  fusion_k: 60
+  # 融合后交给重排保留的条数
+  rerank_top_n: 5
+
 task:
   # worker 轮询间隔（秒）
   poll_interval_seconds: 2

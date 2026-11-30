@@ -121,7 +121,15 @@ func (s *Server) searchKnowledgeBase(c *gin.Context) {
 		return
 	}
 
-	items, err := s.Retrieval.Search(ctx, kbID, req.Query, req.TopK)
+	topK := req.TopK
+	if topK <= 0 {
+		topK = 5
+	}
+	if topK > 50 {
+		topK = 50
+	}
+
+	items, err := s.Retrieval.Search(ctx, kbID, req.Query, topK)
 	if err != nil {
 		s.internalError(c, err)
 		return

@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	defaultRetrieveTopK = 8
 	maxContextCitations = 5
 	maxContextRunes     = 6000
 )
@@ -89,7 +88,8 @@ func (s *Service) Stream(ctx context.Context, q Query, emit Emitter) (*Answer, e
 		return nil, fmt.Errorf("rag: llm client is not configured")
 	}
 
-	results, err := s.retriever.Search(ctx, q.KnowledgeBaseID, q.Question, defaultRetrieveTopK)
+	// limit=0 表示返回全部融合候选，交由重排按 RETRIEVAL_RERANK_TOP_N 截断。
+	results, err := s.retriever.Search(ctx, q.KnowledgeBaseID, q.Question, 0)
 	if err != nil {
 		return nil, fmt.Errorf("rag: retrieve: %w", err)
 	}

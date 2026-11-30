@@ -98,9 +98,14 @@ func main() {
 	kbService := knowledge.NewService(gormDB)
 	docService := document.NewService(gormDB, store, kbService, document.DefaultMaxUploadBytes)
 	chatService := chat.NewService(gormDB, kbService)
-	retrievalService := retrieval.NewService(gormDB, embedder, log)
+	retrievalService := retrieval.NewService(gormDB, embedder, retrieval.Config{
+		VectorTopK:  cfg.Retrieval.VectorTopK,
+		KeywordTopK: cfg.Retrieval.KeywordTopK,
+		FusionK:     cfg.Retrieval.FusionK,
+		RerankTopN:  cfg.Retrieval.RerankTopN,
+	}, log)
 	ragService := rag.NewService(retrievalService, reranker, chatClient, rag.Config{
-		RerankTopN:     5,
+		RerankTopN:     cfg.Retrieval.RerankTopN,
 		RerankRequired: cfg.Rerank.Required,
 	}, log)
 

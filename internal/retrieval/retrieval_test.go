@@ -3,10 +3,13 @@ package retrieval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/embedding"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 )
 
 func TestQueryTerms(t *testing.T) {
@@ -102,5 +105,100 @@ func TestResultPageJSONIsNullWhenUnknown(t *testing.T) {
 	}
 	if page, ok := decoded["page"].(float64); !ok || page != 3 {
 		t.Fatalf("page = %v, want 3", decoded["page"])
+	}
+}
+
+func makeResult(id uuid.UUID, content string) Result {
+	return Result{ChunkID: id, DocumentID: uuid.New(), DocumentName: "doc.md", Content: content}
+}
+
+func TestFuseRRFOrderAndDedupe(t *testing.T) {
+	a, b, c := uuid.New(), uuid.New(), uuid.New()
+	vector := []Result{makeResult(a, "A"), makeResult(b, "B")}
+	keyword := []Result{makeResult(b, "B"), makeResult(c, "C")}
+
+	fused := FuseRRF(60, vector, keyword)
+	if len(fused) != 3 {
+		t.Fatalf("fused = %d, want 3 (dedupe by chunk id)", len(fused))
+	}
+	// B 命中两路，RRF 分数最高。
+	if fused[0].ChunkID != b {
+		t.Fatalf("top result = %s, want B (%s)", fused[0].ChunkID, b)
+	}
+	// A 与 C 各命中一路的 rank 1/rank 2：A 在向量路 rank1，C 在关键词路 rank2。
+	if fused[1].ChunkID != a || fused[2].ChunkID != c {
+		t.Fatalf("unexpected order: %s, %s", fused[1].ChunkID, fused[2].ChunkID)
+	}
+
+	wantB := 1.0/62 + 1.0/61
+	if diff := fused[0].Score - wantB; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("B score = %v, want %v", fused[0].Score, wantB)
+	}
+	if cScores := fused[1].Score; cScores <= fused[2].Score {
+		t.Fatalf("rank1 should outrank rank2: %v <= %v", fused[1].Score, fused[2].Score)
+	}
+}
+
+func TestFuseRRFStableTieBreak(t *testing.T) {
+	a := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	b := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	// 两路 rank 相同：分数相同时按 chunk id 稳定排序。
+	fused := FuseRRF(60, []Result{makeResult(b, "B")}, []Result{makeResult(a, "A")})
+	if len(fused) != 2 || fused[0].ChunkID != a || fused[1].ChunkID != b {
+		t.Fatalf("expected stable tie-break by id, got %s then %s", fused[0].ChunkID, fused[1].ChunkID)
+	}
+}
+
+func TestCombineDegradesOnSinglePathFailure(t *testing.T) {
+	id := uuid.New()
+	vectorRecall := func() ([]Result, error) { return nil, errors.New("vector down") }
+	keywordRecall := func() ([]Result, error) { return []Result{makeResult(id, "hit")}, nil }
+
+	results, err := combine(vectorRecall, keywordRecall, 60, 0, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("expected degrade, got error: %v", err)
+	}
+	if len(results) != 1 || results[0].ChunkID != id {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+}
+
+func TestCombineFailsWhenBothPathsFail(t *testing.T) {
+	vectorRecall := func() ([]Result, error) { return nil, errors.New("vector down") }
+	keywordRecall := func() ([]Result, error) { return nil, errors.New("keyword down") }
+
+	if _, err := combine(vectorRecall, keywordRecall, 60, 0, zerolog.Nop()); err == nil {
+		t.Fatal("expected error when both paths fail")
+	}
+}
+
+func TestCombineHonorsLimit(t *testing.T) {
+	var keyword []Result
+	for i := 0; i < 10; i++ {
+		keyword = append(keyword, makeResult(uuid.New(), "c"))
+	}
+	vectorRecall := func() ([]Result, error) { return nil, nil }
+	keywordRecall := func() ([]Result, error) { return keyword, nil }
+
+	results, err := combine(vectorRecall, keywordRecall, 60, 3, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("combine: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("results = %d, want 3", len(results))
+	}
+}
+
+func TestCombineAllowsUnconfiguredEmbedding(t *testing.T) {
+	id := uuid.New()
+	vectorRecall := func() ([]Result, error) { return nil, embedding.ErrNotConfigured }
+	keywordRecall := func() ([]Result, error) { return []Result{makeResult(id, "hit")}, nil }
+
+	results, err := combine(vectorRecall, keywordRecall, 60, 0, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("unconfigured embedding should not fail search: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
 	}
 }

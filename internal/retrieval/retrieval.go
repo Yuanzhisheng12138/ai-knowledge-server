@@ -3,7 +3,9 @@ package retrieval
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -25,50 +27,142 @@ type Result struct {
 	Score   float64 `json:"score"`
 }
 
-// Service 负责检索编排。
+// 默认检索参数（文档 12.1 / 12.7）。
+const (
+	defaultVectorTopK  = 30
+	defaultKeywordTopK = 30
+	defaultFusionK     = 60
+	defaultRerankTopN  = 5
+)
+
+// Config 控制混合召回的规模与 RRF 融合参数。
+type Config struct {
+	// VectorTopK 是向量召回条数（默认 30）。
+	VectorTopK int
+	// KeywordTopK 是关键词召回条数（默认 30）。
+	KeywordTopK int
+	// FusionK 是 RRF 公式中的常数 k（默认 60）。
+	FusionK int
+	// RerankTopN 是融合后交给重排保留的条数（默认 5），供 rag 使用。
+	RerankTopN int
+}
+
+func (c Config) normalized() Config {
+	if c.VectorTopK <= 0 {
+		c.VectorTopK = defaultVectorTopK
+	}
+	if c.KeywordTopK <= 0 {
+		c.KeywordTopK = defaultKeywordTopK
+	}
+	if c.FusionK <= 0 {
+		c.FusionK = defaultFusionK
+	}
+	if c.RerankTopN <= 0 {
+		c.RerankTopN = defaultRerankTopN
+	}
+	return c
+}
+
+// Service 负责混合检索编排。
 type Service struct {
 	db       *gorm.DB
 	embedder embedding.Embedder
+	cfg      Config
 	log      zerolog.Logger
 }
 
 // NewService 创建检索服务。
-func NewService(db *gorm.DB, embedder embedding.Embedder, log zerolog.Logger) *Service {
-	return &Service{db: db, embedder: embedder, log: log}
+func NewService(db *gorm.DB, embedder embedding.Embedder, cfg Config, log zerolog.Logger) *Service {
+	return &Service{db: db, embedder: embedder, cfg: cfg.normalized(), log: log}
 }
 
-// Search 是混合检索入口：
-//   - Embedding 可用时优先向量检索，失败或为空时回退关键词检索；
-//   - TODO(stage2): 接入向量/关键词加权融合（RRF）并重排。
-func (s *Service) Search(ctx context.Context, kbID uuid.UUID, query string, topK int) ([]Result, error) {
+// Search 是混合检索入口：向量召回与关键词召回各自独立执行，
+// 再用 RRF 融合并去重。
+//
+// limit > 0 时截断返回条数；limit <= 0 时返回全部融合结果，供上层重排使用。
+// 单路失败只告警并使用另一路；两路都失败才返回错误。
+func (s *Service) Search(ctx context.Context, kbID uuid.UUID, query string, limit int) ([]Result, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return []Result{}, nil
 	}
-	if topK <= 0 {
-		topK = 5
-	}
-	if topK > 50 {
-		topK = 50
-	}
 
-	if s.embedder != nil && s.embedder.Configured() {
-		results, err := s.VectorSearch(ctx, kbID, query, topK)
-		if err != nil {
-			s.log.Warn().Err(err).Msg("vector search failed, falling back to keyword search")
-		} else if len(results) > 0 {
-			return results, nil
+	vectorRecall := func() ([]Result, error) {
+		return s.VectorSearch(ctx, kbID, query, s.cfg.VectorTopK)
+	}
+	keywordRecall := func() ([]Result, error) {
+		return s.KeywordSearch(ctx, kbID, query, s.cfg.KeywordTopK)
+	}
+	return combine(vectorRecall, keywordRecall, s.cfg.FusionK, limit, s.log)
+}
+
+// combine 执行两路召回并按 RRF 融合。抽成独立函数便于单元测试。
+func combine(vectorRecall, keywordRecall func() ([]Result, error), fusionK, limit int, log zerolog.Logger) ([]Result, error) {
+	vectorResults, vectorErr := vectorRecall()
+	if vectorErr != nil {
+		if errors.Is(vectorErr, embedding.ErrNotConfigured) {
+			log.Debug().Msg("vector recall skipped: embedding is not configured")
+		} else {
+			log.Warn().Err(vectorErr).Msg("vector recall failed, continuing with keyword recall")
 		}
 	}
 
-	results, err := s.KeywordSearch(ctx, kbID, query, topK)
-	if err != nil {
-		return nil, err
+	keywordResults, keywordErr := keywordRecall()
+	if keywordErr != nil {
+		log.Warn().Err(keywordErr).Msg("keyword recall failed, continuing with vector recall")
 	}
-	if results == nil {
-		results = []Result{}
+
+	if vectorErr != nil && keywordErr != nil {
+		return nil, fmt.Errorf("retrieval: both recall paths failed: vector: %v; keyword: %w", vectorErr, keywordErr)
 	}
-	return results, nil
+
+	fused := FuseRRF(fusionK, vectorResults, keywordResults)
+	if limit > 0 && len(fused) > limit {
+		fused = fused[:limit]
+	}
+	if fused == nil {
+		fused = []Result{}
+	}
+	return fused, nil
+}
+
+// FuseRRF 使用 Reciprocal Rank Fusion 合并多路排名：score = Σ 1/(k+rank)。
+// 同一 chunk_id 只保留一次，分数累加；结果按融合分数降序（同分按 chunk id 稳定排序）。
+func FuseRRF(k int, lists ...[]Result) []Result {
+	if k <= 0 {
+		k = defaultFusionK
+	}
+
+	type entry struct {
+		result Result
+		score  float64
+	}
+	byID := make(map[uuid.UUID]*entry)
+
+	for _, list := range lists {
+		for rank, r := range list {
+			contribution := 1.0 / float64(k+rank+1)
+			if existing, ok := byID[r.ChunkID]; ok {
+				existing.score += contribution
+				continue
+			}
+			byID[r.ChunkID] = &entry{result: r, score: contribution}
+		}
+	}
+
+	fused := make([]Result, 0, len(byID))
+	for _, e := range byID {
+		result := e.result
+		result.Score = e.score
+		fused = append(fused, result)
+	}
+	sort.SliceStable(fused, func(i, j int) bool {
+		if fused[i].Score != fused[j].Score {
+			return fused[i].Score > fused[j].Score
+		}
+		return fused[i].ChunkID.String() < fused[j].ChunkID.String()
+	})
+	return fused
 }
 
 // VectorSearch 使用 pgvector 余弦距离检索。

@@ -27,6 +27,7 @@ type Config struct {
 	LLM       LLMConfig       `yaml:"llm"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Rerank    RerankConfig    `yaml:"rerank"`
+	Retrieval RetrievalConfig `yaml:"retrieval"`
 	JWT       JWTConfig       `yaml:"jwt"`
 	Task      TaskConfig      `yaml:"task"`
 
@@ -170,6 +171,14 @@ type RerankConfig struct {
 	TimeoutSeconds int  `yaml:"timeout_seconds"`
 }
 
+// RetrievalConfig 是混合检索参数（文档 12.1 / 12.7）。
+type RetrievalConfig struct {
+	VectorTopK  int `yaml:"vector_top_k"`
+	KeywordTopK int `yaml:"keyword_top_k"`
+	FusionK     int `yaml:"fusion_k"`
+	RerankTopN  int `yaml:"rerank_top_n"`
+}
+
 type JWTConfig struct {
 	Secret   string `yaml:"secret"`
 	TTLHours int    `yaml:"ttl_hours"`
@@ -199,8 +208,14 @@ func Default() *Config {
 			TimeoutSeconds: 30,
 		},
 		Rerank: RerankConfig{TimeoutSeconds: 30},
-		JWT:    JWTConfig{TTLHours: 72},
-		Task:   TaskConfig{PollIntervalSeconds: 2},
+		Retrieval: RetrievalConfig{
+			VectorTopK:  30,
+			KeywordTopK: 30,
+			FusionK:     60,
+			RerankTopN:  5,
+		},
+		JWT:  JWTConfig{TTLHours: 72},
+		Task: TaskConfig{PollIntervalSeconds: 2},
 	}
 }
 
@@ -393,6 +408,11 @@ func applyEnv(c *Config) {
 		}
 	}
 	setInt(&c.Rerank.TimeoutSeconds, "RERANK_TIMEOUT_SECONDS")
+
+	setInt(&c.Retrieval.VectorTopK, "RETRIEVAL_VECTOR_TOP_K")
+	setInt(&c.Retrieval.KeywordTopK, "RETRIEVAL_KEYWORD_TOP_K")
+	setInt(&c.Retrieval.FusionK, "RETRIEVAL_FUSION_K")
+	setInt(&c.Retrieval.RerankTopN, "RETRIEVAL_RERANK_TOP_N")
 
 	setString(&c.JWT.Secret, "JWT_SECRET")
 	setInt(&c.JWT.TTLHours, "JWT_TTL_HOURS")

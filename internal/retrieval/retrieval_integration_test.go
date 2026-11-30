@@ -78,7 +78,7 @@ func TestKeywordSearchIntegration(t *testing.T) {
 		}
 	}
 
-	svc := NewService(tx, nil, zerolog.Nop())
+	svc := NewService(tx, nil, Config{}, zerolog.Nop())
 
 	tests := []struct {
 		query       string
