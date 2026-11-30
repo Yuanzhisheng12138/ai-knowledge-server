@@ -20,12 +20,16 @@ storage:
   local_dir: "data"
 
 s3:
+  # 支持 "minio:9000"、"http://minio:9000"、"https://minio:9000"；
+  # 路径与尾部斜杠会被忽略，scheme 用于推断是否启用 TLS。
   endpoint: ""
   bucket: ""
   access_key: ""
   secret_key: ""
   region: ""
-  use_ssl: false
+  # 未设置时按 endpoint 的 scheme 推断（https -> true，http/无 scheme -> false）；
+  # 显式设置后以该值为准。
+  # use_ssl: false
 
 parser:
   # Parser 服务地址（不含 /api/v1，服务端会自动追加 /api/v1/parse）

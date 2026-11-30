@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -55,12 +56,72 @@ type S3Config struct {
 	AccessKey string `yaml:"access_key"`
 	SecretKey string `yaml:"secret_key"`
 	Region    string `yaml:"region"`
-	UseSSL    bool   `yaml:"use_ssl"`
+	// UseSSL 为 nil 表示未显式配置，此时由 Endpoint 的 scheme 推断；
+	// 显式配置（YAML 的 use_ssl 或环境变量 S3_USE_SSL）时以显式值为准。
+	UseSSL *bool `yaml:"use_ssl"`
 }
 
 // Configured 表示 S3 是否配置完成；未配置时使用本地目录回退。
 func (c S3Config) Configured() bool {
 	return c.Endpoint != "" && c.Bucket != ""
+}
+
+// NormalizeEndpoint 把 S3_ENDPOINT 规范化为 minio-go 需要的 host[:port]。
+//
+// 支持 "minio:9000"、"http://minio:9000"、"https://minio:9000" 三种写法，
+// 会丢弃路径、查询参数与尾部斜杠。scheme 用于推断是否启用 TLS：
+// https -> true，http / 无 scheme -> false；若显式配置了 UseSSL 则以显式值为准。
+func (c S3Config) NormalizeEndpoint() (string, bool, error) {
+	raw := strings.TrimSpace(c.Endpoint)
+	if raw == "" {
+		return "", false, fmt.Errorf("endpoint is empty")
+	}
+
+	secure := false
+	if c.UseSSL != nil {
+		secure = *c.UseSSL
+	}
+
+	var parsed *url.URL
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", false, fmt.Errorf("parse endpoint %q: %w", raw, err)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			if c.UseSSL == nil {
+				secure = false
+			}
+		case "https":
+			if c.UseSSL == nil {
+				secure = true
+			}
+		default:
+			return "", false, fmt.Errorf("unsupported scheme %q in %q (only http/https)", u.Scheme, raw)
+		}
+		parsed = u
+	} else {
+		// 没有 scheme 时先截掉路径/查询参数，再按 "//host[:port]" 解析以复用 URL 校验。
+		trimmed := raw
+		if i := strings.IndexAny(trimmed, "/?#"); i >= 0 {
+			trimmed = trimmed[:i]
+		}
+		u, err := url.Parse("//" + trimmed)
+		if err != nil {
+			return "", false, fmt.Errorf("parse endpoint %q: %w", raw, err)
+		}
+		parsed = u
+	}
+
+	if parsed.User != nil {
+		return "", false, fmt.Errorf("endpoint %q must not contain credentials", raw)
+	}
+	host := strings.TrimSpace(parsed.Host)
+	if host == "" {
+		return "", false, fmt.Errorf("endpoint %q has no host", raw)
+	}
+	return host, secure, nil
 }
 
 type ParserConfig struct {
@@ -175,6 +236,11 @@ func (c *Config) Validate() error {
 	if c.Embedding.Dim <= 0 {
 		return fmt.Errorf("EMBEDDING_DIM must be positive")
 	}
+	if c.S3.Endpoint != "" {
+		if _, _, err := c.S3.NormalizeEndpoint(); err != nil {
+			return fmt.Errorf("invalid S3_ENDPOINT: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -237,7 +303,13 @@ func applyEnv(c *Config) {
 	setString(&c.S3.AccessKey, "S3_ACCESS_KEY")
 	setString(&c.S3.SecretKey, "S3_SECRET_KEY")
 	setString(&c.S3.Region, "S3_REGION")
-	setBool(&c.S3.UseSSL, "S3_USE_SSL")
+	if v, ok := os.LookupEnv("S3_USE_SSL"); ok {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			if b, err := strconv.ParseBool(trimmed); err == nil {
+				c.S3.UseSSL = &b
+			}
+		}
+	}
 
 	setString(&c.Parser.BaseURL, "PARSER_BASE_URL")
 	setInt(&c.Parser.TimeoutSeconds, "PARSER_TIMEOUT_SECONDS")
@@ -282,16 +354,4 @@ func setInt(dst *int, key string) {
 		return
 	}
 	*dst = n
-}
-
-func setBool(dst *bool, key string) {
-	v, ok := os.LookupEnv(key)
-	if !ok {
-		return
-	}
-	b, err := strconv.ParseBool(strings.TrimSpace(v))
-	if err != nil {
-		return
-	}
-	*dst = b
 }

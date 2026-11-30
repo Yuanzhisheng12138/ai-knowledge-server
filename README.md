@@ -135,11 +135,11 @@ Makefile
 | `DATABASE_MAX_OPEN_CONNS` | 最大连接数 | `20` |
 | `DATABASE_MAX_IDLE_CONNS` | 最大空闲连接数 | `5` |
 | `STORAGE_LOCAL_DIR` | 本地存储目录 | `data` |
-| `S3_ENDPOINT` | S3 兼容服务地址 | 空 |
+| `S3_ENDPOINT` | S3 兼容服务地址；支持 `minio:9000`、`http://minio:9000`、`https://minio:9000`（路径与尾部斜杠会被忽略） | 空 |
 | `S3_BUCKET` | 桶名 | 空 |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 访问密钥 | 空 |
 | `S3_REGION` | 区域（可选） | 空 |
-| `S3_USE_SSL` | 是否使用 HTTPS | `false` |
+| `S3_USE_SSL` | 是否使用 HTTPS；未设置时由 `S3_ENDPOINT` 的 scheme 推断（https -> true），显式设置优先 | 空（推断） |
 | `PARSER_BASE_URL` | Parser 服务地址（不含 `/api/v1`，服务端自动追加） | `http://localhost:8090` |
 | `LLM_BASE_URL` | LLM OpenAI 兼容地址（含 `/v1`） | 空 |
 | `LLM_API_KEY` | LLM 密钥 | 空 |
@@ -163,6 +163,7 @@ Makefile
 - **未配置 Embedding**：文档处理在 embedding 阶段失败（状态 `failed`，`error_message` 给出原因）；检索使用 PostgreSQL 全文检索 + `ILIKE` 兜底。
 - **未配置 Rerank**：跳过重排，保留检索顺序。
 - **未配置 S3**：文件写入 `STORAGE_LOCAL_DIR`（默认 `data/`）。
+- **S3_ENDPOINT 写法**：同时接受 `minio:9000`、`http://minio:9000`、`https://minio:9000`；路径与尾部斜杠会被忽略，scheme 用于推断 TLS，显式 `S3_USE_SSL` 优先。
 - **未配置 `JWT_SECRET`**：启动时生成随机密钥并打印警告，重启后旧 Token 失效。
 
 ## API 摘要

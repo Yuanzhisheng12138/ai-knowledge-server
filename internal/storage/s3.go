@@ -17,13 +17,20 @@ type S3Store struct {
 }
 
 // NewS3 创建 S3 存储客户端。
+// endpoint 会先被规范化为 host[:port]（接受带 http/https scheme 的写法）。
 func NewS3(cfg config.S3Config) (*S3Store, error) {
-	if cfg.Endpoint == "" || cfg.Bucket == "" {
-		return nil, notConfigured("S3_ENDPOINT / S3_BUCKET")
+	if cfg.Bucket == "" {
+		return nil, notConfigured("S3_BUCKET")
 	}
-	client, err := minio.New(cfg.Endpoint, &minio.Options{
+
+	endpoint, secure, err := cfg.NormalizeEndpoint()
+	if err != nil {
+		return nil, fmt.Errorf("storage: invalid S3_ENDPOINT: %w", err)
+	}
+
+	client, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
+		Secure: secure,
 		Region: cfg.Region,
 	})
 	if err != nil {
