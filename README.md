@@ -1,1 +1,248 @@
 # ai-knowledge-server
+
+AI 知识库服务的 Go 后端，采用**模块化单体**架构，同时承担：用户与权限、知识库管理、文档生命周期、异步处理、RAG 编排、向量/关键词检索、模型调用与 SSE 流式输出。
+
+本仓库是 `web` / `parser` / `deploy` 三个仓库并行开发时约定的**共享 API 契约 v1**的服务端实现，契约见 [docs/api-contract.md](docs/api-contract.md)。契约字段不得随意修改。
+
+## 技术栈
+
+- Go 1.23+ / Gin / GORM
+- PostgreSQL + pgvector
+- S3 兼容对象存储（MinIO 客户端），未配置时回退本地目录
+- JWT（Bearer）鉴权
+- OpenAI 兼容的 LLM / Embedding / Rerank HTTP 接口
+- SSE（Server-Sent Events）流式回答
+
+## 架构
+
+```mermaid
+flowchart LR
+    Client[Web / API Client] -->|REST + SSE| API[cmd/api<br/>Gin HTTP]
+    API --> Auth[auth<br/>JWT / bcrypt]
+    API --> KB[knowledge]
+    API --> Doc[document]
+    API --> Chat[chat]
+    API --> RAG[rag]
+    RAG --> Ret[retrieval<br/>pgvector + FTS]
+    RAG --> Rerank[rerank]
+    RAG --> LLM[llm]
+    Doc --> Store[storage<br/>S3 / local]
+    Doc --> Parser[parser service]
+    API --> DB[(PostgreSQL + pgvector)]
+    Ret --> DB
+    Worker[cmd/worker] --> Tasks[task]
+    Tasks --> Ingest[rag.Ingest]
+    Ingest --> Parser
+    Ingest --> Embedding[embedding]
+    Ingest --> Store
+    Ingest --> DB
+```
+
+请求链路：
+
+- **文档入库**：上传 -> 保存对象存储 -> 创建 `documents` + `document_tasks` -> worker 领取任务 -> parser 解析 -> chunk 切分 -> embedding -> 写入 `document_chunks` -> 文档状态 `ready`。
+- **问答**：检索（向量优先、关键词兜底）-> rerank（可选）-> 组装 Prompt -> LLM 流式生成 -> SSE 推送 `citations` / `delta` / `done`。
+
+## 目录结构
+
+```
+cmd/
+  api/             HTTP 服务入口
+  worker/          异步任务 worker 入口
+  migrate/         数据库迁移入口
+internal/
+  api/             路由、中间件、handler、SSE
+  auth/            JWT 与密码哈希
+  chat/            会话与消息
+  chunk/           递归文本切分（含单元测试）
+  config/          配置加载（YAML + 环境变量）
+  db/              连接与迁移执行
+  document/        文档服务与 parser 客户端
+  embedding/       Embedding 接口与 OpenAI 兼容适配器
+  knowledge/       知识库与成员鉴权
+  llm/             LLM 接口、OpenAI 适配器、本地回显降级
+  logging/         zerolog 初始化
+  model/           GORM 实体
+  rag/             入库与问答编排
+  rerank/          Rerank 接口与 OpenAI 兼容适配器
+  retrieval/       pgvector 向量检索 + 全文检索
+  storage/         S3 / 本地目录存储
+  task/            document_tasks 轮询 worker
+configs/config.yaml
+migrations/        0001_init.up.sql / 0001_init.down.sql
+docs/api-contract.md
+Dockerfile
+Makefile
+```
+
+## 本地启动
+
+前置条件：Go 1.23+、PostgreSQL 14+、pgvector 0.5+（HNSW 索引需要）。
+
+1. 创建数据库并安装扩展：
+
+   ```sql
+   CREATE DATABASE ai_knowledge;
+   \c ai_knowledge
+   CREATE EXTENSION IF NOT EXISTS vector;
+   ```
+
+2. 复制环境变量示例并按需修改：
+
+   ```bash
+   cp .env.example .env
+   # 进程管理器需要加载 .env；或直接 export 变量
+   export DATABASE_URL='postgres://postgres:postgres@localhost:5432/ai_knowledge?sslmode=disable'
+   ```
+
+3. 执行迁移：
+
+   ```bash
+   make migrate
+   # 等价于 go run ./cmd/migrate -dir migrations
+   ```
+
+4. 启动 API（默认 8080）：
+
+   ```bash
+   make run
+   ```
+
+5. 另开终端启动 worker（文档解析/向量化需要它）：
+
+   ```bash
+   make run-worker
+   ```
+
+6. 健康检查：
+
+   ```bash
+   curl http://localhost:8080/health
+   # {"status":"ok"}
+   ```
+
+> Parser 服务默认地址 `http://localhost:8090`，需要单独启动（契约见 docs/api-contract.md）。
+> 未配置 Embedding 时文档仍可上传，但会在 embedding 阶段标记为 `failed`，检索自动退化为关键词检索。
+
+## 环境变量
+
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `CONFIG_FILE` | 配置文件路径 | `configs/config.yaml` |
+| `SERVER_PORT` | HTTP 端口 | `8080` |
+| `SERVER_MODE` | `debug` / `release` | `debug` |
+| `DATABASE_URL` | PostgreSQL DSN | 本地开发 DSN（见 config.yaml） |
+| `DATABASE_MAX_OPEN_CONNS` | 最大连接数 | `20` |
+| `DATABASE_MAX_IDLE_CONNS` | 最大空闲连接数 | `5` |
+| `STORAGE_LOCAL_DIR` | 本地存储目录 | `data` |
+| `S3_ENDPOINT` | S3 兼容服务地址 | 空 |
+| `S3_BUCKET` | 桶名 | 空 |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 访问密钥 | 空 |
+| `S3_REGION` | 区域（可选） | 空 |
+| `S3_USE_SSL` | 是否使用 HTTPS | `false` |
+| `PARSER_BASE_URL` | Parser 服务地址（不含 `/api/v1`，服务端自动追加） | `http://localhost:8090` |
+| `LLM_BASE_URL` | LLM OpenAI 兼容地址（含 `/v1`） | 空 |
+| `LLM_API_KEY` | LLM 密钥 | 空 |
+| `LLM_MODEL` | LLM 模型名 | 空 |
+| `EMBEDDING_BASE_URL` | Embedding 地址（含 `/v1`） | 空 |
+| `EMBEDDING_API_KEY` | Embedding 密钥 | 空 |
+| `EMBEDDING_MODEL` | Embedding 模型名 | 空 |
+| `EMBEDDING_DIM` | 向量维度，必须与模型和迁移一致 | `1536` |
+| `RERANK_BASE_URL` | Rerank 地址 | 空 |
+| `RERANK_API_KEY` | Rerank 密钥 | 空 |
+| `RERANK_MODEL` | Rerank 模型名 | 空 |
+| `JWT_SECRET` | JWT 签名密钥；为空时启动生成随机密钥 | 空 |
+| `JWT_TTL_HOURS` | Token 有效期 | `72` |
+| `TASK_POLL_INTERVAL_SECONDS` | worker 轮询间隔 | `2` |
+
+所有密钥仅通过环境变量注入，仓库中不包含真实密钥。
+
+## 行为与降级说明
+
+- **未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`**：聊天接口使用本地回显客户端，仍会走检索并推送 `citations` / `delta`，但回答内容是回显提示，仅用于验证 SSE 链路。若本地 OpenAI 兼容服务无需鉴权，可把 `LLM_API_KEY` 设为任意非空值（如 `local`）。
+- **未配置 Embedding**：文档处理在 embedding 阶段失败（状态 `failed`，`error_message` 给出原因）；检索使用 PostgreSQL 全文检索 + `ILIKE` 兜底。
+- **未配置 Rerank**：跳过重排，保留检索顺序。
+- **未配置 S3**：文件写入 `STORAGE_LOCAL_DIR`（默认 `data/`）。
+- **未配置 `JWT_SECRET`**：启动时生成随机密钥并打印警告，重启后旧 Token 失效。
+
+## API 摘要
+
+基础路径 `/api/v1`，除注册/登录外均需 `Authorization: Bearer <token>`。
+
+- 鉴权：`POST /auth/register`、`POST /auth/login`、`GET /auth/me`
+- 知识库：`GET|POST /knowledge-bases`、`GET|PUT|DELETE /knowledge-bases/{id}`
+- 文档：`POST|GET /knowledge-bases/{id}/documents`、`GET|DELETE /documents/{id}`
+- 检索：`POST /knowledge-bases/{id}/search`
+- 会话：`POST|GET /chat/sessions`、`GET|POST /chat/sessions/{id}/messages`（POST 为 SSE）
+
+统一错误体：
+
+```json
+{"error":{"code":"not_found","message":"document: not found"}}
+```
+
+完整请求/响应、状态码、SSE 事件定义见 [docs/api-contract.md](docs/api-contract.md)。
+
+## 数据库迁移
+
+- 迁移文件位于 `migrations/`，命名 `<版本>_<描述>.up.sql` / `.down.sql`。
+- `cmd/migrate` 会创建 `schema_migrations` 表，按文件名顺序执行未应用的 `.up.sql`，每个文件在事务中执行。
+- 当前只自动执行 up；回滚请手动执行对应 `down.sql`：
+
+  ```bash
+  psql "$DATABASE_URL" -f migrations/0001_init.down.sql
+  ```
+
+- 向量维度（1536）写在 `migrations/0001_init.up.sql` 与 `EMBEDDING_DIM` 中。**更换 Embedding 模型时必须同步调整维度并重建 HNSW 索引。**
+
+## 测试与质量
+
+```bash
+go build ./...
+go vet ./...
+go test ./...
+```
+
+单元测试不依赖 PostgreSQL（目前覆盖 `internal/chunk` 的切分行为）。CI 见 `.github/workflows/ci.yml`。
+
+## Docker
+
+```bash
+docker build -t ai-knowledge-server:dev .
+docker run --rm -p 8080:8080 \
+  -e DATABASE_URL='postgres://user:pass@host:5432/ai_knowledge?sslmode=disable' \
+  -e JWT_SECRET='change-me' \
+  ai-knowledge-server:dev
+```
+
+镜像内包含 `api`、`worker`、`migrate` 三个可执行文件，worker 用 `docker run ... worker` 覆盖 entrypoint 启动。
+
+## 当前实现边界与 TODO
+
+已实现：
+
+- 契约 v1 全部路由、统一错误体、JWT 鉴权
+- 知识库/文档/会话 CRUD（真实 DB）
+- 文档上传到对象存储 + `document_tasks` 入队
+- worker 轮询任务、parser 调用、递归切分、embedding 入库、状态流转
+- pgvector 余弦相似度检索 + PostgreSQL 全文检索 + `ILIKE` 兜底
+- rerank、LLM 流式适配器与本地回显降级
+- SSE：`citations` -> `delta` -> `done` / `error`
+- 迁移、Dockerfile、Makefile、CI、契约文档
+
+TODO / 已知限制：
+
+1. **混合检索融合**：当前向量命中直接返回，否则关键词；阶段二按 RRF 或权重融合两路结果。
+2. **中文全文检索**：使用 `simple` 配置，建议切换 zhparser / pg_jieba 并调整 GIN 索引。
+3. **成员权限**：目前写操作仅限所有者，成员仅有读权限；后续补充 `admin` 角色。
+4. **任务可靠性**：失败最多重试 3 次，无退避/死信队列；建议引入退避与监控指标。
+5. **分页**：列表接口暂未分页，数据量增大后需补充 `limit` / `offset`。
+6. **会话标题**：未自动根据首轮对话生成标题。
+7. **Token 计数**：`token_count` 目前按字符数估算，接入真实 tokenizer 后替换。
+8. **删除清理**：删除知识库时对象存储文件不会批量清理（DB 记录会级联删除）。
+9. **动态模型配置**：`model_configs` 表已建，但运行时仍以环境变量为准。
+10. **可观测性**：仅有结构化日志，暂无 Prometheus 指标与链路追踪。
+
+## 许可
+
+内部项目，未声明开源许可。

@@ -1,0 +1,369 @@
+# 共享 API 契约 v1
+
+- 基础路径：`/api/v1`
+- 鉴权：除注册/登录外，所有接口必须携带 `Authorization: Bearer <JWT>`。
+- 请求/响应编码：JSON（文档上传为 `multipart/form-data`，聊天回复为 `text/event-stream`）。
+- 时间格式：RFC 3339（如 `2026-01-01T08:00:00Z`）。
+- ID：UUID 字符串。
+
+本文件是 `web` / `parser` / `deploy` 仓库共享的契约，**不得单方面修改字段**。
+
+## 统一错误体
+
+所有非 2xx 响应返回：
+
+```json
+{
+  "error": {
+    "code": "not_found",
+    "message": "document: not found"
+  }
+}
+```
+
+| HTTP | code | 含义 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 请求体/参数非法 |
+| 401 | `unauthorized` | 未登录或 Token 无效 |
+| 403 | `forbidden` | 无权访问该资源 |
+| 404 | `not_found` | 资源不存在 |
+| 409 | `conflict` | 资源冲突（如用户名已存在） |
+| 413 | `file_too_large` | 上传文件超过限制 |
+| 500 | `internal_error` | 服务端错误 |
+
+## 鉴权
+
+### POST /auth/register
+
+请求：
+
+```json
+{"username":"alice","password":"secret123","display_name":"Alice"}
+```
+
+- `username` 3-64 字符；`password` 6-72 字节；`display_name` 可省略，默认等于 username。
+
+响应 `201`：
+
+```json
+{
+  "user": {
+    "id": "uuid",
+    "username": "alice",
+    "display_name": "Alice",
+    "created_at": "2026-01-01T08:00:00Z"
+  }
+}
+```
+
+### POST /auth/login
+
+请求：
+
+```json
+{"username":"alice","password":"secret123"}
+```
+
+响应 `200`：
+
+```json
+{
+  "token": "<jwt>",
+  "user": {"id":"uuid","username":"alice","display_name":"Alice","created_at":"2026-01-01T08:00:00Z"}
+}
+```
+
+失败 `401`：`{"error":{"code":"unauthorized","message":"invalid username or password"}}`
+
+### GET /auth/me
+
+响应 `200`：`{"user":{...}}`
+
+## 知识库
+
+### GET /knowledge-bases
+
+响应 `200`：
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "name": "产品手册",
+      "description": "内部产品资料",
+      "doc_count": 3,
+      "created_at": "2026-01-01T08:00:00Z"
+    }
+  ]
+}
+```
+
+### POST /knowledge-bases
+
+请求：
+
+```json
+{"name":"产品手册","description":"内部产品资料"}
+```
+
+响应 `201`：知识库对象（字段同上，无 `items` 包装）。
+
+### GET /knowledge-bases/{id}
+
+响应 `200`：知识库对象。
+
+### PUT /knowledge-bases/{id}
+
+请求同创建，响应 `200`：知识库对象。仅所有者可操作。
+
+### DELETE /knowledge-bases/{id}
+
+响应 `204 No Content`。仅所有者可操作，关联文档/会话级联删除。
+
+## 文档
+
+### POST /knowledge-bases/{id}/documents
+
+- `Content-Type: multipart/form-data`
+- 文件字段名：`file`
+- 大小上限：100 MiB
+
+响应 `201`：
+
+```json
+{"id":"uuid","filename":"guide.pdf","status":"pending"}
+```
+
+文档入库为异步流程，需运行 `cmd/worker`。
+
+### GET /knowledge-bases/{id}/documents
+
+响应 `200`：
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "filename": "guide.pdf",
+      "size_bytes": 102400,
+      "status": "ready",
+      "error_message": "",
+      "created_at": "2026-01-01T08:00:00Z"
+    }
+  ]
+}
+```
+
+### GET /documents/{id}
+
+响应 `200`：
+
+```json
+{
+  "id": "uuid",
+  "knowledge_base_id": "uuid",
+  "filename": "guide.pdf",
+  "file_type": "pdf",
+  "size_bytes": 102400,
+  "status": "ready",
+  "error_message": "",
+  "page_count": 12,
+  "chunk_count": 48,
+  "created_at": "2026-01-01T08:00:00Z"
+}
+```
+
+### DELETE /documents/{id}
+
+响应 `204 No Content`，同时删除 chunks 与存储对象。
+
+### 文档状态枚举
+
+```
+pending -> parsing -> chunking -> embedding -> ready
+                                            \-> failed
+```
+
+`failed` 时 `error_message` 给出原因（如 parser 不可用、embedding 未配置）。
+
+## 检索
+
+### POST /knowledge-bases/{id}/search
+
+请求：
+
+```json
+{"query":"如何配置权限","top_k":5}
+```
+
+- `top_k` 省略时默认 5，最大 50。
+- 当前实现：Embedding 可用时优先 pgvector 余弦检索；向量不可用/无结果时回退全文检索，再回退 `ILIKE`。
+
+响应 `200`：
+
+```json
+{
+  "items": [
+    {
+      "chunk_id": "uuid",
+      "document_id": "uuid",
+      "document_name": "guide.pdf",
+      "page": 3,
+      "content": "……",
+      "score": 0.82
+    }
+  ]
+}
+```
+
+## 聊天
+
+### POST /chat/sessions
+
+请求：
+
+```json
+{"knowledge_base_id":"uuid","title":"权限问题"}
+```
+
+响应 `201`：
+
+```json
+{
+  "id": "uuid",
+  "knowledge_base_id": "uuid",
+  "title": "权限问题",
+  "created_at": "2026-01-01T08:00:00Z",
+  "updated_at": "2026-01-01T08:00:00Z"
+}
+```
+
+### GET /chat/sessions?knowledge_base_id={uuid}
+
+`knowledge_base_id` 可省略，返回当前用户全部会话。
+
+响应 `200`：`{"items":[{...会话对象}]}`
+
+### GET /chat/sessions/{id}/messages
+
+响应 `200`：
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "role": "assistant",
+      "content": "根据文档……",
+      "citations": [
+        {
+          "document_id": "uuid",
+          "document_name": "guide.pdf",
+          "chunk_id": "uuid",
+          "page": 3,
+          "snippet": "……",
+          "score": 0.82
+        }
+      ],
+      "created_at": "2026-01-01T08:00:00Z"
+    }
+  ]
+}
+```
+
+### POST /chat/sessions/{id}/messages（SSE）
+
+请求：
+
+```json
+{"content":"如何配置权限？"}
+```
+
+响应头：
+
+```
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Connection: keep-alive
+```
+
+服务端按以下顺序推送事件（事件名与 data 结构固定）：
+
+```
+event: citations
+data: {"citations":[{"document_id":"uuid","document_name":"guide.pdf","chunk_id":"uuid","page":3,"snippet":"...","score":0.82}]}
+
+event: delta
+data: {"content":"根据"}
+
+event: delta
+data: {"content":"文档……"}
+
+event: done
+data: {"message_id":"uuid"}
+```
+
+异常时：
+
+```
+event: error
+data: {"message":"...错误说明..."}
+```
+
+说明：
+
+- `citations` 在生成开始前推送一次；无检索结果时 `citations` 为空数组。
+- `delta` 为增量文本，客户端按顺序拼接。
+- `done` 表示回答已持久化，`message_id` 可用于刷新消息列表。
+- 服务端会先保存用户消息再开始流式输出。
+- 客户端断开时，服务端尽力保存已生成的部分回答。
+
+## Parser 服务契约（Server 作为调用方）
+
+- 基础路径：`/api/v1`（由 `PARSER_BASE_URL` 配置，默认 `http://localhost:8090`）
+- `GET /health` -> `{"status":"ok"}`
+- `POST /parse`：`multipart/form-data`，字段名 `file`
+
+响应：
+
+```json
+{
+  "document": {
+    "filename": "guide.pdf",
+    "file_type": "pdf",
+    "page_count": 12,
+    "size_bytes": 102400,
+    "parser": "pdfium",
+    "warnings": []
+  },
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 1,
+      "page": 1,
+      "text": "第一章",
+      "table": null,
+      "meta": {}
+    },
+    {
+      "type": "table",
+      "level": 0,
+      "page": 2,
+      "text": "",
+      "table": {"rows": [["列1", "列2"], ["值1", "值2"]]},
+      "meta": {}
+    }
+  ]
+}
+```
+
+`block.type` 枚举：`heading` / `paragraph` / `list` / `table` / `image`。
+
+## 服务端实现约定
+
+- 创建类接口返回 `201`，删除类接口返回 `204`。
+- 列表接口统一 `{"items":[...]}`。
+- JWT 默认有效期 72 小时，可通过 `JWT_TTL_HOURS` 调整。
+- 服务端监听端口 `8080`（`SERVER_PORT`）。

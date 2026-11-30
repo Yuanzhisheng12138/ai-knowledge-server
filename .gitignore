@@ -1,0 +1,23 @@
+# 编译产物
+/bin/
+/dist/
+
+# 本地数据（本地对象存储回退目录）
+/data/
+
+# 环境变量与密钥
+.env
+.env.local
+*.pem
+
+# 测试与覆盖率
+coverage.out
+*.test
+
+# 编辑器 / 系统文件
+.idea/
+.vscode/
+.DS_Store
+
+# 日志
+*.log

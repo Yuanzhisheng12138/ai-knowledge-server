@@ -1,0 +1,86 @@
+package api
+
+import (
+	"net/http"
+
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/auth"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/chat"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/config"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/document"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rag"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
+	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog"
+	"gorm.io/gorm"
+)
+
+// Deps 是 API 层依赖。
+type Deps struct {
+	Config    *config.Config
+	Log       zerolog.Logger
+	DB        *gorm.DB
+	Auth      *auth.Manager
+	Knowledge *knowledge.Service
+	Documents *document.Service
+	Retrieval *retrieval.Service
+	RAG       *rag.Service
+	Chat      *chat.Service
+}
+
+// Server 承载 HTTP handler 的依赖。
+type Server struct {
+	Deps
+}
+
+// NewRouter 注册全部路由与中间件。
+func NewRouter(deps Deps) *gin.Engine {
+	if deps.Config.Server.Mode == "release" {
+		gin.SetMode(gin.ReleaseMode)
+	} else {
+		gin.SetMode(gin.DebugMode)
+	}
+
+	s := &Server{Deps: deps}
+	r := gin.New()
+	r.HandleMethodNotAllowed = true
+	r.Use(requestLogger(deps.Log), recovery(deps.Log))
+	r.NoRoute(func(c *gin.Context) {
+		fail(c, http.StatusNotFound, CodeNotFound, "route not found")
+	})
+	r.NoMethod(func(c *gin.Context) {
+		fail(c, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "method not allowed")
+	})
+
+	r.GET("/health", s.health)
+
+	v1 := r.Group("/api/v1")
+	v1.POST("/auth/register", s.register)
+	v1.POST("/auth/login", s.login)
+
+	authed := v1.Group("")
+	authed.Use(s.requireAuth())
+	{
+		authed.GET("/auth/me", s.me)
+
+		authed.GET("/knowledge-bases", s.listKnowledgeBases)
+		authed.POST("/knowledge-bases", s.createKnowledgeBase)
+		authed.GET("/knowledge-bases/:id", s.getKnowledgeBase)
+		authed.PUT("/knowledge-bases/:id", s.updateKnowledgeBase)
+		authed.DELETE("/knowledge-bases/:id", s.deleteKnowledgeBase)
+
+		authed.POST("/knowledge-bases/:id/documents", s.uploadDocument)
+		authed.GET("/knowledge-bases/:id/documents", s.listDocuments)
+		authed.POST("/knowledge-bases/:id/search", s.searchKnowledgeBase)
+
+		authed.GET("/documents/:id", s.getDocument)
+		authed.DELETE("/documents/:id", s.deleteDocument)
+
+		authed.POST("/chat/sessions", s.createChatSession)
+		authed.GET("/chat/sessions", s.listChatSessions)
+		authed.GET("/chat/sessions/:id/messages", s.listMessages)
+		authed.POST("/chat/sessions/:id/messages", s.postMessage)
+	}
+
+	return r
+}

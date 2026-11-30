@@ -1,0 +1,297 @@
+// Package config 负责加载服务配置。
+//
+// 加载顺序为：内置默认值 -> YAML 文件 -> 环境变量，后者覆盖前者。
+// 配置中不保存任何真实密钥，密钥一律从环境变量读取。
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config 是服务运行所需的全部配置。
+type Config struct {
+	Server    ServerConfig    `yaml:"server"`
+	Database  DatabaseConfig  `yaml:"database"`
+	Storage   StorageConfig   `yaml:"storage"`
+	S3        S3Config        `yaml:"s3"`
+	Parser    ParserConfig    `yaml:"parser"`
+	LLM       LLMConfig       `yaml:"llm"`
+	Embedding EmbeddingConfig `yaml:"embedding"`
+	Rerank    RerankConfig    `yaml:"rerank"`
+	JWT       JWTConfig       `yaml:"jwt"`
+	Task      TaskConfig      `yaml:"task"`
+
+	// JWTSecretGenerated 表示 JWT secret 是启动时随机生成的，
+	// 调用方应打印警告提示生产环境显式配置。
+	JWTSecretGenerated bool `yaml:"-"`
+}
+
+type ServerConfig struct {
+	Port int    `yaml:"port"`
+	Mode string `yaml:"mode"`
+}
+
+type DatabaseConfig struct {
+	URL          string `yaml:"url"`
+	MaxOpenConns int    `yaml:"max_open_conns"`
+	MaxIdleConns int    `yaml:"max_idle_conns"`
+}
+
+type StorageConfig struct {
+	LocalDir string `yaml:"local_dir"`
+}
+
+type S3Config struct {
+	Endpoint  string `yaml:"endpoint"`
+	Bucket    string `yaml:"bucket"`
+	AccessKey string `yaml:"access_key"`
+	SecretKey string `yaml:"secret_key"`
+	Region    string `yaml:"region"`
+	UseSSL    bool   `yaml:"use_ssl"`
+}
+
+// Configured 表示 S3 是否配置完成；未配置时使用本地目录回退。
+func (c S3Config) Configured() bool {
+	return c.Endpoint != "" && c.Bucket != ""
+}
+
+type ParserConfig struct {
+	BaseURL        string `yaml:"base_url"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
+type LLMConfig struct {
+	BaseURL        string `yaml:"base_url"`
+	APIKey         string `yaml:"api_key"`
+	Model          string `yaml:"model"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
+type EmbeddingConfig struct {
+	BaseURL        string `yaml:"base_url"`
+	APIKey         string `yaml:"api_key"`
+	Model          string `yaml:"model"`
+	Dim            int    `yaml:"dim"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
+type RerankConfig struct {
+	BaseURL        string `yaml:"base_url"`
+	APIKey         string `yaml:"api_key"`
+	Model          string `yaml:"model"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
+type JWTConfig struct {
+	Secret   string `yaml:"secret"`
+	TTLHours int    `yaml:"ttl_hours"`
+}
+
+type TaskConfig struct {
+	PollIntervalSeconds int `yaml:"poll_interval_seconds"`
+}
+
+// Default 返回本地开发可用的默认配置。
+func Default() *Config {
+	return &Config{
+		Server: ServerConfig{Port: 8080, Mode: "debug"},
+		Database: DatabaseConfig{
+			URL:          "postgres://postgres:postgres@localhost:5432/ai_knowledge?sslmode=disable",
+			MaxOpenConns: 20,
+			MaxIdleConns: 5,
+		},
+		Storage: StorageConfig{LocalDir: "data"},
+		Parser:  ParserConfig{BaseURL: "http://localhost:8090", TimeoutSeconds: 120},
+		LLM:     LLMConfig{TimeoutSeconds: 120},
+		Embedding: EmbeddingConfig{
+			Dim:            1536,
+			TimeoutSeconds: 30,
+		},
+		Rerank: RerankConfig{TimeoutSeconds: 30},
+		JWT:    JWTConfig{TTLHours: 72},
+		Task:   TaskConfig{PollIntervalSeconds: 2},
+	}
+}
+
+// Load 读取配置文件并应用环境变量覆盖。
+//
+// path 为空时依次尝试 CONFIG_FILE 环境变量与 configs/config.yaml；
+// 文件不存在不算错误，直接使用默认值 + 环境变量。
+func Load(path string) (*Config, error) {
+	cfg := Default()
+
+	if path == "" {
+		path = os.Getenv("CONFIG_FILE")
+	}
+	if path == "" {
+		path = "configs/config.yaml"
+	}
+
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if err := yaml.Unmarshal(data, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %s: %w", path, err)
+		}
+	case os.IsNotExist(err):
+		// 允许无配置文件启动
+	default:
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	applyEnv(cfg)
+
+	if cfg.JWT.Secret == "" {
+		secret, err := randomSecret()
+		if err != nil {
+			return nil, fmt.Errorf("generate jwt secret: %w", err)
+		}
+		cfg.JWT.Secret = secret
+		cfg.JWTSecretGenerated = true
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Validate 校验关键配置项。
+func (c *Config) Validate() error {
+	if c.Server.Port <= 0 || c.Server.Port > 65535 {
+		return fmt.Errorf("invalid server port: %d", c.Server.Port)
+	}
+	if c.Database.URL == "" {
+		return fmt.Errorf("DATABASE_URL is required")
+	}
+	if c.Embedding.Dim <= 0 {
+		return fmt.Errorf("EMBEDDING_DIM must be positive")
+	}
+	return nil
+}
+
+// JWTTTL 返回 Token 有效期。
+func (c *Config) JWTTTL() time.Duration {
+	if c.JWT.TTLHours <= 0 {
+		return 72 * time.Hour
+	}
+	return time.Duration(c.JWT.TTLHours) * time.Hour
+}
+
+// ParserTimeout 返回 Parser 调用超时。
+func (c *Config) ParserTimeout() time.Duration {
+	return secondsOrDefault(c.Parser.TimeoutSeconds, 120)
+}
+
+// LLMTimeout 返回 LLM 调用超时。
+func (c *Config) LLMTimeout() time.Duration {
+	return secondsOrDefault(c.LLM.TimeoutSeconds, 120)
+}
+
+// EmbeddingTimeout 返回 Embedding 调用超时。
+func (c *Config) EmbeddingTimeout() time.Duration {
+	return secondsOrDefault(c.Embedding.TimeoutSeconds, 30)
+}
+
+// RerankTimeout 返回 Rerank 调用超时。
+func (c *Config) RerankTimeout() time.Duration {
+	return secondsOrDefault(c.Rerank.TimeoutSeconds, 30)
+}
+
+// TaskPollInterval 返回任务轮询间隔。
+func (c *Config) TaskPollInterval() time.Duration {
+	return secondsOrDefault(c.Task.PollIntervalSeconds, 2)
+}
+
+func secondsOrDefault(v, def int) time.Duration {
+	if v <= 0 {
+		v = def
+	}
+	return time.Duration(v) * time.Second
+}
+
+func randomSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func applyEnv(c *Config) {
+	setString(&c.Database.URL, "DATABASE_URL")
+	setInt(&c.Database.MaxOpenConns, "DATABASE_MAX_OPEN_CONNS")
+	setInt(&c.Database.MaxIdleConns, "DATABASE_MAX_IDLE_CONNS")
+
+	setString(&c.Storage.LocalDir, "STORAGE_LOCAL_DIR")
+	setString(&c.S3.Endpoint, "S3_ENDPOINT")
+	setString(&c.S3.Bucket, "S3_BUCKET")
+	setString(&c.S3.AccessKey, "S3_ACCESS_KEY")
+	setString(&c.S3.SecretKey, "S3_SECRET_KEY")
+	setString(&c.S3.Region, "S3_REGION")
+	setBool(&c.S3.UseSSL, "S3_USE_SSL")
+
+	setString(&c.Parser.BaseURL, "PARSER_BASE_URL")
+	setInt(&c.Parser.TimeoutSeconds, "PARSER_TIMEOUT_SECONDS")
+
+	setString(&c.LLM.BaseURL, "LLM_BASE_URL")
+	setString(&c.LLM.APIKey, "LLM_API_KEY")
+	setString(&c.LLM.Model, "LLM_MODEL")
+	setInt(&c.LLM.TimeoutSeconds, "LLM_TIMEOUT_SECONDS")
+
+	setString(&c.Embedding.BaseURL, "EMBEDDING_BASE_URL")
+	setString(&c.Embedding.APIKey, "EMBEDDING_API_KEY")
+	setString(&c.Embedding.Model, "EMBEDDING_MODEL")
+	setInt(&c.Embedding.Dim, "EMBEDDING_DIM")
+	setInt(&c.Embedding.TimeoutSeconds, "EMBEDDING_TIMEOUT_SECONDS")
+
+	setString(&c.Rerank.BaseURL, "RERANK_BASE_URL")
+	setString(&c.Rerank.APIKey, "RERANK_API_KEY")
+	setString(&c.Rerank.Model, "RERANK_MODEL")
+	setInt(&c.Rerank.TimeoutSeconds, "RERANK_TIMEOUT_SECONDS")
+
+	setString(&c.JWT.Secret, "JWT_SECRET")
+	setInt(&c.JWT.TTLHours, "JWT_TTL_HOURS")
+
+	setInt(&c.Server.Port, "SERVER_PORT")
+	setString(&c.Server.Mode, "SERVER_MODE")
+	setInt(&c.Task.PollIntervalSeconds, "TASK_POLL_INTERVAL_SECONDS")
+}
+
+func setString(dst *string, key string) {
+	if v, ok := os.LookupEnv(key); ok {
+		*dst = strings.TrimSpace(v)
+	}
+}
+
+func setInt(dst *int, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return
+	}
+	*dst = n
+}
+
+func setBool(dst *bool, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		return
+	}
+	*dst = b
+}
