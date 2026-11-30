@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/chunk"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/document"
@@ -19,6 +18,13 @@ import (
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
 )
+
+// ChunkingConfig 同时支持 token 预算（推荐）与 rune 预算（高级覆盖）。
+// Runes.MaxRunes > 0 时优先使用 rune 配置。
+type ChunkingConfig struct {
+	Tokens chunk.TokenConfig
+	Runes  chunk.Config
+}
 
 // EmbeddingMeta 描述写入 document_chunks 的向量来源，便于换模型后追踪。
 type EmbeddingMeta struct {
@@ -33,7 +39,7 @@ type Ingester struct {
 	parser   document.Parser
 	store    storage.Store
 	embedder embedding.Embedder
-	chunkCfg chunk.Config
+	chunking ChunkingConfig
 	meta     EmbeddingMeta
 	log      zerolog.Logger
 }
@@ -44,7 +50,7 @@ func NewIngester(
 	parser document.Parser,
 	store storage.Store,
 	embedder embedding.Embedder,
-	chunkCfg chunk.Config,
+	chunking ChunkingConfig,
 	meta EmbeddingMeta,
 	log zerolog.Logger,
 ) *Ingester {
@@ -53,7 +59,7 @@ func NewIngester(
 		parser:   parser,
 		store:    store,
 		embedder: embedder,
-		chunkCfg: chunkCfg,
+		chunking: chunking,
 		meta:     meta,
 		log:      log,
 	}
@@ -80,7 +86,7 @@ func (i *Ingester) Ingest(ctx context.Context, docID uuid.UUID) error {
 		return i.fail(ctx, docID, model.DocumentStatusParsing, err)
 	}
 
-	planned := buildPlannedChunks(parsed, i.chunkCfg)
+	planned := buildPlannedChunks(parsed, i.chunking)
 	if len(planned) == 0 {
 		return i.fail(ctx, docID, model.DocumentStatusChunking, errors.New("parser returned no readable content"))
 	}
@@ -118,7 +124,7 @@ func (i *Ingester) Ingest(ctx context.Context, docID uuid.UUID) error {
 			ChunkIndex:         idx,
 			Content:            p.Text,
 			Page:               p.Page,
-			TokenCount:         utf8.RuneCountInString(p.Text) / 4,
+			TokenCount:         chunk.EstimateTokens(p.Text),
 			EmbeddingModel:     i.meta.Model,
 			EmbeddingVersion:   i.meta.Version,
 			EmbeddingDimension: len(vectors[idx]),
@@ -209,14 +215,21 @@ func (i *Ingester) fail(ctx context.Context, docID uuid.UUID, stage string, caus
 	return cause
 }
 
-func buildPlannedChunks(parsed *document.ParseResult, cfg chunk.Config) []plannedChunk {
+func buildPlannedChunks(parsed *document.ParseResult, cfg ChunkingConfig) []plannedChunk {
 	planned := make([]plannedChunk, 0, len(parsed.Blocks))
 	for _, block := range parsed.Blocks {
 		text := blockText(block)
 		if text == "" {
 			continue
 		}
-		for _, c := range chunk.Split(text, cfg) {
+
+		var chunks []chunk.Chunk
+		if cfg.Runes.MaxRunes > 0 {
+			chunks = chunk.Split(text, cfg.Runes)
+		} else {
+			chunks = chunk.SplitByTokens(text, cfg.Tokens)
+		}
+		for _, c := range chunks {
 			planned = append(planned, plannedChunk{Text: c.Text, Page: block.Page})
 		}
 	}

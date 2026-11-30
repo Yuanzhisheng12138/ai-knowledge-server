@@ -28,6 +28,7 @@ type Config struct {
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Rerank    RerankConfig    `yaml:"rerank"`
 	Retrieval RetrievalConfig `yaml:"retrieval"`
+	Chunk     ChunkConfig     `yaml:"chunk"`
 	JWT       JWTConfig       `yaml:"jwt"`
 	Task      TaskConfig      `yaml:"task"`
 
@@ -179,6 +180,15 @@ type RetrievalConfig struct {
 	RerankTopN  int `yaml:"rerank_top_n"`
 }
 
+// ChunkConfig 控制文档切分（文档 12.7：512 tokens / 64 overlap）。
+// MaxRunes > 0 时按 rune 预算覆盖 token 配置（高级用法）。
+type ChunkConfig struct {
+	SizeTokens    int `yaml:"size_tokens"`
+	OverlapTokens int `yaml:"overlap_tokens"`
+	MaxRunes      int `yaml:"max_runes"`
+	OverlapRunes  int `yaml:"overlap_runes"`
+}
+
 type JWTConfig struct {
 	Secret   string `yaml:"secret"`
 	TTLHours int    `yaml:"ttl_hours"`
@@ -214,8 +224,9 @@ func Default() *Config {
 			FusionK:     60,
 			RerankTopN:  5,
 		},
-		JWT:  JWTConfig{TTLHours: 72},
-		Task: TaskConfig{PollIntervalSeconds: 2},
+		Chunk: ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
+		JWT:   JWTConfig{TTLHours: 72},
+		Task:  TaskConfig{PollIntervalSeconds: 2},
 	}
 }
 
@@ -413,6 +424,11 @@ func applyEnv(c *Config) {
 	setInt(&c.Retrieval.KeywordTopK, "RETRIEVAL_KEYWORD_TOP_K")
 	setInt(&c.Retrieval.FusionK, "RETRIEVAL_FUSION_K")
 	setInt(&c.Retrieval.RerankTopN, "RETRIEVAL_RERANK_TOP_N")
+
+	setInt(&c.Chunk.SizeTokens, "CHUNK_SIZE_TOKENS")
+	setInt(&c.Chunk.OverlapTokens, "CHUNK_OVERLAP_TOKENS")
+	setInt(&c.Chunk.MaxRunes, "CHUNK_MAX_RUNES")
+	setInt(&c.Chunk.OverlapRunes, "CHUNK_OVERLAP_RUNES")
 
 	setString(&c.JWT.Secret, "JWT_SECRET")
 	setInt(&c.JWT.TTLHours, "JWT_TTL_HOURS")

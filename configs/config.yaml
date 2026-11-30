@@ -83,6 +83,15 @@ retrieval:
   # 融合后交给重排保留的条数
   rerank_top_n: 5
 
+chunk:
+  # 切分预算（文档 12.7）。512 tokens 不等于 512 汉字：
+  # 中文约 1 token/字，英文约 4 字符/token，实际 rune 预算按文本 token 密度换算。
+  size_tokens: 512
+  overlap_tokens: 64
+  # 高级覆盖：设置 max_runes > 0 时忽略上面的 token 预算，直接按 rune 切分
+  max_runes: 0
+  overlap_runes: 0
+
 task:
   # worker 轮询间隔（秒）
   poll_interval_seconds: 2

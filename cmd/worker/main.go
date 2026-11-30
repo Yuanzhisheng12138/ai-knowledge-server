@@ -73,7 +73,7 @@ func main() {
 		parser,
 		store,
 		embedder,
-		chunk.Config{MaxRunes: 800, OverlapRunes: 100, MinRunes: 80},
+		chunkingConfig(cfg.Chunk),
 		rag.EmbeddingMeta{
 			Model:     cfg.Embedding.Model,
 			Version:   cfg.Embedding.Version,
@@ -95,4 +95,23 @@ func main() {
 	if err := worker.Run(ctx); err != nil {
 		log.Fatal().Err(err).Msg("task worker stopped unexpectedly")
 	}
+}
+
+// chunkingConfig 把配置转换为切分预算：默认按 token，MaxRunes>0 时用 rune 覆盖。
+func chunkingConfig(cfg config.ChunkConfig) rag.ChunkingConfig {
+	out := rag.ChunkingConfig{
+		Tokens: chunk.TokenConfig{Size: cfg.SizeTokens, Overlap: cfg.OverlapTokens},
+	}
+	if cfg.MaxRunes > 0 {
+		overlap := cfg.OverlapRunes
+		if overlap < 0 {
+			overlap = 0
+		}
+		out.Runes = chunk.Config{
+			MaxRunes:     cfg.MaxRunes,
+			OverlapRunes: overlap,
+			MinRunes:     cfg.MaxRunes / 10,
+		}
+	}
+	return out
 }

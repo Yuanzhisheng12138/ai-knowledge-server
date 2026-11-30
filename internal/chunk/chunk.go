@@ -207,3 +207,100 @@ func tailRunes(s string, n int) string {
 	}
 	return string(runes[len(runes)-n:])
 }
+
+// TokenConfig 是按 token 预算切分的配置（文档 12.7：512/64）。
+type TokenConfig struct {
+	Size    int
+	Overlap int
+}
+
+const (
+	defaultSizeTokens    = 512
+	defaultOverlapTokens = 64
+	// cjkRunesPerToken：中日韩字符约 1 字符 1 token。
+	cjkRunesPerToken = 1.0
+	// latinRunesPerToken：其余字符约 4 字符 1 token。
+	latinRunesPerToken = 4.0
+)
+
+func (c TokenConfig) normalized() TokenConfig {
+	if c.Size <= 0 {
+		c.Size = defaultSizeTokens
+	}
+	if c.Overlap < 0 {
+		c.Overlap = 0
+	}
+	if c.Overlap >= c.Size {
+		c.Overlap = c.Size / 8
+	}
+	return c
+}
+
+// IsCJK 判断是否为中日韩字符。
+func IsCJK(r rune) bool {
+	switch {
+	case r >= 0x4E00 && r <= 0x9FFF, // CJK 统一表意文字
+		r >= 0x3400 && r <= 0x4DBF, // 扩展 A
+		r >= 0xF900 && r <= 0xFAFF, // 兼容表意文字
+		r >= 0x3040 && r <= 0x30FF, // 日文假名
+		r >= 0xAC00 && r <= 0xD7AF: // 韩文音节
+		return true
+	}
+	return false
+}
+
+// EstimateTokens 轻量估算 token 数：CJK 每字符约 1 token，其余每 4 字符约 1 token。
+// 这是近似值，不依赖具体 tokenizer；用于切分预算与统计，不作为计费依据。
+func EstimateTokens(text string) int {
+	cjk := 0
+	other := 0
+	for _, r := range text {
+		if IsCJK(r) {
+			cjk++
+		} else {
+			other++
+		}
+	}
+	// 非 CJK 部分向上取整，避免把少量字符算成 0 token。
+	return cjk + (other+3)/4
+}
+
+// RunesForTokens 按给定文本的实测 token 密度，把 token 预算换算为 rune 预算。
+//
+// 纯中文约 1 rune/token，纯英文约 4 runes/token，混合文本介于两者之间；
+// 结果被限制在 [tokens, 4*tokens] 区间，避免极端文本产生异常预算。
+func RunesForTokens(tokens int, text string) int {
+	if tokens <= 0 {
+		return 0
+	}
+	runes := utf8.RuneCountInString(text)
+	estimated := EstimateTokens(text)
+	if runes == 0 || estimated == 0 {
+		// 文本为空时按 CJK 保守估计（1 rune/token）。
+		return tokens
+	}
+
+	budget := int(float64(tokens) * float64(runes) / float64(estimated))
+	if budget < tokens {
+		budget = tokens
+	}
+	if budget > tokens*int(latinRunesPerToken) {
+		budget = tokens * int(latinRunesPerToken)
+	}
+	return budget
+}
+
+// SplitByTokens 按 token 预算切分：先把预算换算成该文本的 rune 预算，再复用 Split。
+//
+// 注意 512 tokens 并不等于 512 个汉字：中文约 1 token/字，英文约 4 字符/token，
+// 因此同一 token 预算在不同语言下对应的字符数不同。
+func SplitByTokens(text string, cfg TokenConfig) []Chunk {
+	cfg = cfg.normalized()
+	maxRunes := RunesForTokens(cfg.Size, text)
+	overlapRunes := RunesForTokens(cfg.Overlap, text)
+	return Split(text, Config{
+		MaxRunes:     maxRunes,
+		OverlapRunes: overlapRunes,
+		MinRunes:     maxRunes / 10,
+	})
+}
