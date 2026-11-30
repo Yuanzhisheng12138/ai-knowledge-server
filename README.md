@@ -13,6 +13,17 @@ AI 知识库服务的 Go 后端，采用**模块化单体**架构，同时承担
 - OpenAI 兼容的 LLM / Embedding / Rerank HTTP 接口
 - SSE（Server-Sent Events）流式回答
 
+## 容器构建
+
+`Dockerfile` 在 builder 阶段执行 `go mod download`。默认使用 `GOPROXY=https://goproxy.cn,direct`，
+以适配无法直连 `proxy.golang.org` 的网络；需要其他代理时可覆盖：
+
+```bash
+docker build --build-arg GOPROXY=https://proxy.golang.org,direct -t ai-knowledge-server:latest .
+```
+
+`GOSUMDB=off` 只关闭校验和数据库查询，`go.sum` 仍会校验依赖内容。
+
 ## 架构
 
 ```mermaid

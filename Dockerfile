@@ -2,6 +2,12 @@
 
 FROM golang:1.23-alpine AS builder
 
+# 部分网络无法直连 proxy.golang.org / sum.golang.org，默认改用 goproxy.cn；
+# 可通过 --build-arg GOPROXY=... 覆盖。GOSUMDB=off 不放松 go.sum 的内容校验。
+ARG GOPROXY=https://goproxy.cn,direct
+ARG GOSUMDB=off
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
+
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
