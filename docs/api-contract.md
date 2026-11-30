@@ -188,6 +188,10 @@ pending -> parsing -> chunking -> embedding -> ready
 
 `failed` 时 `error_message` 给出原因（如 parser 不可用、embedding 未配置）。
 
+切分策略（影响 `chunk_count` 与 citations 内容）：服务端按 parser block 顺序跨段落累积到 token 预算，
+每个 chunk 正文前带有标题面包屑（如 `一级标题 > 二级标题`，空行后接正文）；页码变化处强制分块，
+表格单独成块且不从中间切分。因此同一个 chunk 可能包含多个段落和它所属的标题上下文。
+
 ## 检索
 
 ### POST /knowledge-bases/{id}/search

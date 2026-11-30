@@ -215,27 +215,6 @@ func (i *Ingester) fail(ctx context.Context, docID uuid.UUID, stage string, caus
 	return cause
 }
 
-func buildPlannedChunks(parsed *document.ParseResult, cfg ChunkingConfig) []plannedChunk {
-	planned := make([]plannedChunk, 0, len(parsed.Blocks))
-	for _, block := range parsed.Blocks {
-		text := blockText(block)
-		if text == "" {
-			continue
-		}
-
-		var chunks []chunk.Chunk
-		if cfg.Runes.MaxRunes > 0 {
-			chunks = chunk.Split(text, cfg.Runes)
-		} else {
-			chunks = chunk.SplitByTokens(text, cfg.Tokens)
-		}
-		for _, c := range chunks {
-			planned = append(planned, plannedChunk{Text: c.Text, Page: block.Page})
-		}
-	}
-	return planned
-}
-
 func blockText(block document.Block) string {
 	var parts []string
 	if text := strings.TrimSpace(block.Text); text != "" {

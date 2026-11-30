@@ -175,8 +175,8 @@ Makefile
 | `RETRIEVAL_KEYWORD_TOP_K` | 关键词召回条数 | `30` |
 | `RETRIEVAL_FUSION_K` | RRF 融合常数 k | `60` |
 | `RETRIEVAL_RERANK_TOP_N` | 融合后交给重排保留的条数 | `5` |
-| `CHUNK_SIZE_TOKENS` | 切分 token 预算 | `512` |
-| `CHUNK_OVERLAP_TOKENS` | 切分重叠 token 预算 | `64` |
+| `CHUNK_SIZE_TOKENS` | 单块 token 预算（结构化切分，跨段落累积到接近该值） | `512` |
+| `CHUNK_OVERLAP_TOKENS` | 同一标题段落内部切分时的重叠 token 预算 | `64` |
 | `CHUNK_MAX_RUNES` | 高级覆盖：>0 时按 rune 切分，忽略 token 预算 | `0` |
 | `CHUNK_OVERLAP_RUNES` | 高级覆盖：rune 重叠 | `0` |
 | `JWT_SECRET` | JWT 签名密钥；为空时启动生成随机密钥 | 空 |
@@ -203,6 +203,11 @@ Makefile
   注意 `simple` 分词器会把整段连续中文当作一个词，因此查询中的关键词之间最好用空格或标点分隔
   （例如「逆变器过温 怎么处理」），真正的词级中文检索需要阶段二接入 zhparser / pg_jieba。
 - **页码**：检索结果与 citations 的 `page` 为 1 基页码；文档无页码信息（如 Markdown）时返回 `null`，不再返回 0。
+- **结构化切分**：按 parser 的 block 顺序跨段落累积，接近 `CHUNK_SIZE_TOKENS` 才落块，避免每个短 block 单独成块。
+  每个块正文前写入标题面包屑（如 `储能设备故障码手册 > 故障码 E002`，空行后接正文），
+  因此标题不会与正文被切开，后续切出来的子块也能知道自己的归属。
+  页码变化先落块以保证 citations 页码准确；表格单独成块且不从中间切分。
+  `CHUNK_OVERLAP_TOKENS` 的重叠只在同一标题段落内部切分时生效，不会跨标题重叠。
 
 ## 对话模型 API 风格（chat / responses）
 
@@ -338,7 +343,8 @@ OpenAI 兼容 HTTP 接口；对话模型仍可使用远程 deepseek-flash。
 - pgvector 余弦相似度检索 + PostgreSQL 全文检索（OR 召回 + `ts_rank` + 整句加权）+ 逐词 `ILIKE` 兜底
 - embedding（批量/重试/维度校验）与 rerank（topN/可配置降级）适配器，兼容 Xinference
 - LLM 流式适配器（chat / responses 两种协议）与本地回显降级
-- token 预算切分（CJK 感知近似）、1024 维迁移与启动维度自检
+- 结构化切分：跨 block 累积 + 标题面包屑 + 表格原子 + 不跨页合并，token 预算（CJK 感知近似）
+- 1024 维迁移与启动维度自检
 - 检索评估命令 `cmd/eval`（Recall@K / MRR / nDCG@10）
 - SSE：`citations` -> `delta` -> `done` / `error`
 - 迁移、Dockerfile、Makefile、CI、契约文档
