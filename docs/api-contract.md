@@ -326,8 +326,13 @@ pending -> parsing -> chunking -> embedding -> ready
 `content` 与 `attachments` 至少填写一个；仅附件时服务端会补一句默认提问。
 `data_base64` 支持裸 base64 或 `data:image/png;base64,...` 形式；实际类型以文件魔数为准，
 仅接受 PNG / JPEG / WebP / GIF，单张上限 `VISION_MAX_IMAGE_BYTES`（默认 8 MiB）。
-`kind=link` 默认只作为文本来源；仅当 `VISION_ALLOW_LINK_FETCH=true` 且主机命中
-`VISION_ALLOWED_HOSTS` 时才会下载成图片再走视觉解析。
+`kind=link` 的解析顺序（主机必须命中 `GRAFANA_ALLOWED_HOSTS` 或 `VISION_ALLOWED_HOSTS`）：
+
+1. **Grafana API 取数**：地址形如 `/d/<uid>[/<slug>]` 时，读取 dashboard JSON 并调用
+   `/api/ds/query`，把面板数据作为证据（`ocr_model=grafana-api`，数值精确、时间绝对）；
+2. **出图 + OCR**：`VISION_ALLOW_LINK_FETCH=true` 时把地址转成 `/render/d/...` 下载 PNG
+   再走视觉解析（需要 Grafana 安装 Image Renderer 插件）；
+3. **仅登记 URL**：以上都不可用时 `ocr_status=skipped`，并在 `ocr_error` 写明原因。
 
 响应头：
 

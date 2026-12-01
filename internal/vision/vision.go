@@ -15,6 +15,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -402,10 +404,56 @@ func FetchImage(ctx context.Context, rawURL string, allowedHosts []string, maxBy
 
 	mimeType := normalizeMime(resp.Header.Get("Content-Type"))
 	if _, ok := allowedMimeTypes[mimeType]; !ok {
-		// 部分 Grafana 渲染接口不返回准确 Content-Type，按 PNG 兜底再交给后续校验。
+		// 只有缺失或通用二进制类型时才按 PNG 兜底；
+		// text/html 之类说明拿到的是面板页面而不是图片，必须明确拒绝。
+		if mimeType != "" && mimeType != "application/octet-stream" {
+			return nil, "", fmt.Errorf(
+				"vision: link returned %q instead of an image; use the Grafana render endpoint (/render/d/<uid>/<slug>)",
+				mimeType,
+			)
+		}
 		mimeType = "image/png"
 	}
 	return data, mimeType, nil
+}
+
+// renderPathPattern 匹配 Grafana 的面板地址：/d/<uid>[/<slug>] 与 /d-solo/<uid>[/<slug>]。
+var renderPathPattern = regexp.MustCompile(`^/d(-solo)?/([A-Za-z0-9_-]+)(?:/[^/]*)?$`)
+
+// RenderURL 把 Grafana 面板浏览地址转换成可直接出图的 render 地址。
+//
+// 面板地址 /d/<uid>/<slug>?var-...&from=..&to=.. 返回的是 HTML 单页应用，
+// 喂给视觉模型没有意义；/render/d/<uid>/<slug>... 才能返回 PNG。
+// 已经带有 /render/ 的地址只补尺寸参数；其它地址返回 false 由调用方降级为文本参考。
+func RenderURL(rawURL string, width, height int) (string, bool) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return "", false
+	}
+	if width <= 0 {
+		width = 1200
+	}
+	if height <= 0 {
+		height = 700
+	}
+
+	path := parsed.Path
+	target := ""
+	switch {
+	case strings.HasPrefix(path, "/render/"):
+		target = path
+	case renderPathPattern.MatchString(path):
+		target = "/render" + path
+	default:
+		return "", false
+	}
+
+	parsed.Path = target
+	query := parsed.Query()
+	query.Set("width", strconv.Itoa(width))
+	query.Set("height", strconv.Itoa(height))
+	parsed.RawQuery = query.Encode()
+	return parsed.String(), true
 }
 
 func hostAllowed(host string, allowed []string) bool {

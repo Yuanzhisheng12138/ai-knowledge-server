@@ -135,3 +135,68 @@ func TestFetchImageReturnsBytesForAllowedHost(t *testing.T) {
 		t.Fatalf("unexpected mime: %q", mimeType)
 	}
 }
+
+func TestRenderURLConvertsPanelAddress(t *testing.T) {
+	raw := "https://grafana.example.com/d/C-nd6CrNk/ems?orgId=1&from=1795986593703&to=1796010845481"
+	got, ok := RenderURL(raw, 1000, 500)
+	if !ok {
+		t.Fatal("panel address should be convertible to a render URL")
+	}
+	if !strings.HasPrefix(got, "https://grafana.example.com/render/d/C-nd6CrNk/ems?") {
+		t.Fatalf("unexpected render url: %s", got)
+	}
+	for _, want := range []string{"width=1000", "height=500", "orgId=1", "from=1795986593703"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("render url missing %q: %s", want, got)
+		}
+	}
+}
+
+func TestRenderURLKeepsDSPanelPath(t *testing.T) {
+	got, ok := RenderURL("https://grafana.example.com/d-solo/abc/api?panelId=12", 0, 0)
+	if !ok {
+		t.Fatal("d-solo panel address should be supported")
+	}
+	if !strings.Contains(got, "/render/d-solo/abc/api") {
+		t.Fatalf("unexpected render url: %s", got)
+	}
+	if !strings.Contains(got, "width=1200") || !strings.Contains(got, "height=700") {
+		t.Fatalf("default size should be applied: %s", got)
+	}
+}
+
+func TestRenderURLAddsSizeToExistingRenderPath(t *testing.T) {
+	got, ok := RenderURL("https://grafana.example.com/render/d/abc/api", 800, 400)
+	if !ok || !strings.Contains(got, "/render/d/abc/api") || !strings.Contains(got, "width=800") {
+		t.Fatalf("unexpected render url: %s ok=%v", got, ok)
+	}
+	// 不应重复添加 /render 前缀。
+	if strings.Contains(got, "/render/render/") {
+		t.Fatalf("render prefix duplicated: %s", got)
+	}
+}
+
+func TestRenderURLRejectsNonPanelAddress(t *testing.T) {
+	for _, raw := range []string{
+		"https://grafana.example.com/api/health",
+		"https://grafana.example.com/",
+		"not-a-url",
+	} {
+		if _, ok := RenderURL(raw, 1200, 700); ok {
+			t.Fatalf("%q should not be treated as a panel address", raw)
+		}
+	}
+}
+
+func TestFetchImageRejectsHTMLResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = w.Write([]byte("<html></html>"))
+	}))
+	defer server.Close()
+
+	_, _, err := FetchImage(context.Background(), server.URL+"/d/abc/ems", []string{"127.0.0.1"}, 1<<20, 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "render") {
+		t.Fatalf("expected a content-type rejection mentioning the render endpoint, got %v", err)
+	}
+}

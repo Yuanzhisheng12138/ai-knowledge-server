@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/config"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/grafana"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/model"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/storage"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/vision"
@@ -64,13 +65,14 @@ type Service struct {
 	db       *gorm.DB
 	store    storage.Store
 	analyzer vision.Analyzer
+	panels   *grafana.Client
 	cfg      config.VisionConfig
 	log      zerolog.Logger
 }
 
-// NewService 创建观测证据服务。
-func NewService(db *gorm.DB, store storage.Store, analyzer vision.Analyzer, cfg config.VisionConfig, log zerolog.Logger) *Service {
-	return &Service{db: db, store: store, analyzer: analyzer, cfg: cfg, log: log}
+// NewService 创建观测证据服务。panels 可为 nil（不启用 Grafana API 取数）。
+func NewService(db *gorm.DB, store storage.Store, analyzer vision.Analyzer, panels *grafana.Client, cfg config.VisionConfig, log zerolog.Logger) *Service {
+	return &Service{db: db, store: store, analyzer: analyzer, panels: panels, cfg: cfg, log: log}
 }
 
 // Enabled 表示视觉模型已配置，截图会被解析成结构化事实。
@@ -164,16 +166,48 @@ func (s *Service) ingestOne(
 		if record.SourceURL == "" {
 			return nil, fmt.Errorf("%w: link url is required", ErrEmptyAttachment)
 		}
+		// 优先走 Grafana API 取真实数据：不受 Image Renderer 插件是否安装的影响。
+		if s.panels != nil && s.panels.Enabled() {
+			evidence, grafanaErr := s.panels.Evidence(ctx, record.SourceURL, question)
+			if grafanaErr == nil {
+				record.OCRStatus = model.OCRStatusDone
+				record.OCRModel = "grafana-api"
+				record.Evidence = evidence
+				record.Filename = evidence.Title
+				return s.persist(ctx, convID, messageID, record, nil, "")
+			}
+			// 不是面板地址属于正常降级；其余错误记录下来，供出图兜底或前端提示。
+			if !errors.Is(grafanaErr, grafana.ErrNotAPanelURL) && !errors.Is(grafanaErr, grafana.ErrHostNotAllowed) {
+				s.log.Warn().Err(grafanaErr).Str("url", record.SourceURL).Msg("grafana api extraction failed")
+			}
+			record.OCRError = grafanaErr.Error()
+		}
+
 		if !s.cfg.AllowLinkFetch {
 			// 未开启链接抓取时只登记 URL，由对话模型把它当作文本参考。
 			record.OCRStatus = model.OCRStatusSkipped
+			if record.OCRError == "" {
+				record.OCRError = "链接解析未开启（VISION_ALLOW_LINK_FETCH=false），仅作为来源参考"
+			}
 			record.Filename = record.SourceURL
 			return s.persist(ctx, convID, messageID, record, nil, "")
 		}
-		fetched, fetchedMime, err := vision.FetchImage(ctx, record.SourceURL, s.cfg.AllowedHosts, s.cfg.MaxImageBytes, s.timeout())
+
+		// 面板浏览地址返回 HTML，必须换成 render 地址才能出图。
+		renderURL, ok := vision.RenderURL(record.SourceURL, s.cfg.RenderWidth, s.cfg.RenderHeight)
+		if !ok {
+			record.OCRStatus = model.OCRStatusSkipped
+			if record.OCRError == "" {
+				record.OCRError = "该链接不是可出图的面板地址（需形如 /d/<uid>/<slug> 或 /render/...）"
+			}
+			record.Filename = record.SourceURL
+			return s.persist(ctx, convID, messageID, record, nil, "")
+		}
+
+		fetched, fetchedMime, err := vision.FetchImage(ctx, renderURL, s.cfg.AllowedHosts, s.cfg.MaxImageBytes, s.linkFetchTimeout())
 		if err != nil {
 			// 抓取失败不算致命错误：保留链接文本参考。
-			s.log.Warn().Err(err).Str("url", record.SourceURL).Msg("fetch panel link failed, falling back to text reference")
+			s.log.Warn().Err(err).Str("url", renderURL).Msg("fetch panel link failed, falling back to text reference")
 			record.OCRStatus = model.OCRStatusSkipped
 			record.OCRError = err.Error()
 			record.Filename = record.SourceURL
@@ -216,6 +250,15 @@ func (s *Service) analyzeWithTimeout(ctx context.Context, data []byte, mimeType,
 		Question:  question,
 		SourceURL: sourceURL,
 	})
+}
+
+// linkFetchTimeout 给面板出图留出比普通请求更长的预算（渲染大面板较慢）。
+func (s *Service) linkFetchTimeout() time.Duration {
+	timeout := s.timeout()
+	if timeout > 30*time.Second {
+		return 30 * time.Second
+	}
+	return timeout
 }
 
 func (s *Service) timeout() time.Duration {

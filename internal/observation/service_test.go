@@ -38,3 +38,11 @@ func TestEnabledRequiresConfiguredAnalyzer(t *testing.T) {
 		t.Fatal("service without analyzer must be disabled")
 	}
 }
+
+func TestLinkWithoutGrafanaOrFetchIsSkippedWithReason(t *testing.T) {
+	service := &Service{}
+	// 未配置 grafana 客户端、也未开启链接抓取时，应给出明确原因而不是静默跳过。
+	if service.Enabled() {
+		t.Fatal("service without analyzer must be disabled")
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/db"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/document"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/embedding"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/grafana"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/llm"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/logging"
@@ -112,7 +113,15 @@ func main() {
 			Bool("link_fetch", visionCfg.AllowLinkFetch).
 			Msg("vision analyzer enabled for chat screenshots")
 	}
-	observationService := observation.NewService(gormDB, store, visionAnalyzer, visionCfg, log)
+	grafanaCfg := cfg.GrafanaResolved()
+	panelClient := grafana.New(grafanaCfg)
+	if panelClient.Enabled() {
+		log.Info().
+			Strs("hosts", grafanaCfg.AllowedHosts).
+			Bool("token", grafanaCfg.Token != "").
+			Msg("grafana panel link extraction enabled")
+	}
+	observationService := observation.NewService(gormDB, store, visionAnalyzer, panelClient, visionCfg, log)
 
 	kbService := knowledge.NewService(gormDB)
 	docService := document.NewService(gormDB, store, kbService, document.DefaultMaxUploadBytes)

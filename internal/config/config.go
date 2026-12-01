@@ -29,6 +29,7 @@ type Config struct {
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Rerank    RerankConfig    `yaml:"rerank"`
 	Retrieval RetrievalConfig `yaml:"retrieval"`
+	Grafana   GrafanaConfig   `yaml:"grafana"`
 	Chunk     ChunkConfig     `yaml:"chunk"`
 	JWT       JWTConfig       `yaml:"jwt"`
 	Task      TaskConfig      `yaml:"task"`
@@ -193,6 +194,23 @@ type VisionConfig struct {
 	AllowLinkFetch bool `yaml:"allow_link_fetch"`
 	// AllowedHosts 是链接下载的主机白名单（支持子域，如 grafana.example.com）。
 	AllowedHosts []string `yaml:"allowed_hosts"`
+	// RenderWidth / RenderHeight 是把面板地址转成 render 出图时的宽高（默认 1200x700）。
+	RenderWidth  int `yaml:"render_width"`
+	RenderHeight int `yaml:"render_height"`
+}
+
+// GrafanaConfig 控制「面板链接 -> Grafana API 取数」。
+//
+// AllowedHosts 为空时回落到 VISION_ALLOWED_HOSTS：两者通常是同一批内部监控域名。
+type GrafanaConfig struct {
+	// Token 是只读 token（可选）；Grafana 开放匿名访问时留空即可。
+	Token string `yaml:"token"`
+	// AllowedHosts 是允许请求的 Grafana 主机（支持子域）。
+	AllowedHosts []string `yaml:"allowed_hosts"`
+	// TimeoutSeconds 是单次 API 调用超时。
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// MaxPanels 是单次最多读取的面板数（默认 12）。
+	MaxPanels int `yaml:"max_panels"`
 }
 
 // RetrievalConfig 是混合检索参数（文档 12.1 / 12.7）。
@@ -246,6 +264,8 @@ func Default() *Config {
 			MaxImageBytes:       8 << 20,
 			MaxImagesPerMessage: 3,
 			TimeoutSeconds:      60,
+			RenderWidth:         1200,
+			RenderHeight:        700,
 		},
 		Retrieval: RetrievalConfig{
 			VectorTopK:  30,
@@ -253,9 +273,10 @@ func Default() *Config {
 			FusionK:     60,
 			RerankTopN:  5,
 		},
-		Chunk: ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
-		JWT:   JWTConfig{TTLHours: 72},
-		Task:  TaskConfig{PollIntervalSeconds: 2},
+		Grafana: GrafanaConfig{TimeoutSeconds: 30, MaxPanels: 12},
+		Chunk:   ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
+		JWT:     JWTConfig{TTLHours: 72},
+		Task:    TaskConfig{PollIntervalSeconds: 2},
 	}
 }
 
@@ -397,6 +418,27 @@ func (c *Config) VisionResolved() VisionConfig {
 	if out.TimeoutSeconds <= 0 {
 		out.TimeoutSeconds = 60
 	}
+	if out.RenderWidth <= 0 {
+		out.RenderWidth = 1200
+	}
+	if out.RenderHeight <= 0 {
+		out.RenderHeight = 700
+	}
+	return out
+}
+
+// GrafanaResolved 返回补齐回落值后的 Grafana 配置。
+func (c *Config) GrafanaResolved() GrafanaConfig {
+	out := c.Grafana
+	if len(out.AllowedHosts) == 0 {
+		out.AllowedHosts = c.VisionResolved().AllowedHosts
+	}
+	if out.TimeoutSeconds <= 0 {
+		out.TimeoutSeconds = 30
+	}
+	if out.MaxPanels <= 0 {
+		out.MaxPanels = 12
+	}
 	return out
 }
 
@@ -489,6 +531,12 @@ func applyEnv(c *Config) {
 	setInt(&c.Vision.TimeoutSeconds, "VISION_TIMEOUT_SECONDS")
 	setBool(&c.Vision.AllowLinkFetch, "VISION_ALLOW_LINK_FETCH")
 	setCSV(&c.Vision.AllowedHosts, "VISION_ALLOWED_HOSTS")
+	setString(&c.Grafana.Token, "GRAFANA_TOKEN")
+	setCSV(&c.Grafana.AllowedHosts, "GRAFANA_ALLOWED_HOSTS")
+	setInt(&c.Grafana.TimeoutSeconds, "GRAFANA_TIMEOUT_SECONDS")
+	setInt(&c.Grafana.MaxPanels, "GRAFANA_MAX_PANELS")
+	setInt(&c.Vision.RenderWidth, "VISION_RENDER_WIDTH")
+	setInt(&c.Vision.RenderHeight, "VISION_RENDER_HEIGHT")
 
 	setInt(&c.Retrieval.VectorTopK, "RETRIEVAL_VECTOR_TOP_K")
 	setInt(&c.Retrieval.KeywordTopK, "RETRIEVAL_KEYWORD_TOP_K")
