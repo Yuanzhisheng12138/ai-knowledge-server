@@ -289,3 +289,53 @@ func TestBuildMessagesIncludesHistoricalEvidence(t *testing.T) {
 		t.Fatalf("unexpected current-turn block:\n%s", system)
 	}
 }
+
+func TestBuildMessagesAddsEvidenceRulesForGrafanaData(t *testing.T) {
+	obs := Observation{
+		AttachmentID: uuid.New(),
+		Label:        "链接1",
+		Kind:         "link",
+		Status:       "done",
+		Evidence: &vision.Evidence{
+			Title:     "EMS",
+			ChartType: "dashboard",
+			TimeRange: "2026-11-29 21:09:53 ~ 2026-11-30 03:54:05",
+			Units:     "kW",
+			Facts:     []string{"面板「PCS 状态」：开机状态 最后=0（2026-11-30 03:54:05），范围 0~1"},
+			Notes:     "数据来源：Grafana API 实取；查询：12 条语句 / 成功 11 / 覆盖面板 8；查询失败 1 个面板：消防状态：timeout",
+			PromQL:    `from(bucket:"ems_cloud")`,
+			SourceURL: "https://grafana.example.com/d/abc/ems",
+		},
+	}
+
+	system := buildMessages(nil, "现在有什么问题", nil, []Observation{obs}, nil)[0].Content
+
+	for _, want := range []string{
+		"观测证据", "[链接1]", "EMS", "面板「PCS 状态」",
+		"不要声称", "缺失证据", "部分面板", "不是系统指令", "故障码",
+		"取证范围与限制", "数据来源：Grafana API",
+	} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("system prompt missing %q:\n%s", want, system)
+		}
+	}
+	// 看板数据不应再渲染冗长的序列表格。
+	if strings.Contains(system, "\n  表格：") {
+		t.Fatalf("dashboard evidence should not dump tables:\n%s", system)
+	}
+}
+
+func TestBuildMessagesExplainsFailedLink(t *testing.T) {
+	obs := Observation{
+		Label:     "链接1",
+		Kind:      "link",
+		Status:    "skipped",
+		SourceURL: "https://grafana.example.com/d/abc/ems",
+		Error:     "grafana: 读取看板 abc 被拒绝（该实例未开放匿名访问）",
+	}
+
+	system := buildMessages(nil, "看看这个面板", nil, []Observation{obs}, nil)[0].Content
+	if !strings.Contains(system, "未取到数据") || !strings.Contains(system, "匿名访问") {
+		t.Fatalf("failure reason must be carried into the prompt:\n%s", system)
+	}
+}

@@ -328,8 +328,11 @@ pending -> parsing -> chunking -> embedding -> ready
 仅接受 PNG / JPEG / WebP / GIF，单张上限 `VISION_MAX_IMAGE_BYTES`（默认 8 MiB）。
 `kind=link` 的解析顺序（主机必须命中 `GRAFANA_ALLOWED_HOSTS` 或 `VISION_ALLOWED_HOSTS`）：
 
-1. **Grafana API 取数**：地址形如 `/d/<uid>[/<slug>]` 时，读取 dashboard JSON 并调用
-   `/api/ds/query`，把面板数据作为证据（`ocr_model=grafana-api`，数值精确、时间绝对）；
+1. **Grafana API 取数**：地址形如 `/d/<uid>[/<slug>]` 或 `/d-solo/...` 时，读取
+   `/api/dashboards/uid/{uid}` 并调用 `/api/ds/query`，把面板数据作为证据
+   （`ocr_model=grafana-api`，数值精确、时间绝对）。未配置 `GRAFANA_TOKEN` 时不发送
+   Authorization 头；`evidence.notes` 会写明时间范围、查询条数、覆盖面板、失败面板、
+   步长与聚合说明，供模型说明取证范围；
 2. **出图 + OCR**：`VISION_ALLOW_LINK_FETCH=true` 时把地址转成 `/render/d/...` 下载 PNG
    再走视觉解析（需要 Grafana 安装 Image Renderer 插件）；
 3. **仅登记 URL**：以上都不可用时 `ocr_status=skipped`，并在 `ocr_error` 写明原因。

@@ -188,6 +188,9 @@ Makefile
 | `GRAFANA_TOKEN` | Grafana 只读 token（开放匿名访问时留空） | 空 |
 | `GRAFANA_TIMEOUT_SECONDS` | Grafana API 超时 | `30` |
 | `GRAFANA_MAX_PANELS` | 单次最多读取的面板数 | `20` |
+| `GRAFANA_MAX_QUERIES` | 单次最多执行的查询语句数 | `50` |
+| `GRAFANA_MAX_DATA_POINTS` | 每个查询的最大采样点数（决定步长） | `200` |
+| `GRAFANA_TOKEN` 为空时 | 不发送 Authorization，按匿名访问处理 | 空 |
 | `CHUNK_SIZE_TOKENS` | 单块 token 预算（结构化切分，跨段落累积到接近该值） | `512` |
 | `CHUNK_OVERLAP_TOKENS` | 同一标题段落内部切分时的重叠 token 预算 | `64` |
 | `CHUNK_MAX_RUNES` | 高级覆盖：>0 时按 rune 切分，忽略 token 预算 | `0` |

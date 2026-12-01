@@ -209,8 +209,12 @@ type GrafanaConfig struct {
 	AllowedHosts []string `yaml:"allowed_hosts"`
 	// TimeoutSeconds 是单次 API 调用超时。
 	TimeoutSeconds int `yaml:"timeout_seconds"`
-	// MaxPanels 是单次最多读取的面板数（默认 12）。
+	// MaxPanels 是单次最多读取的面板数（默认 20）。
 	MaxPanels int `yaml:"max_panels"`
+	// MaxQueries 是单次最多执行的查询语句数（默认 50）。
+	MaxQueries int `yaml:"max_queries"`
+	// MaxDataPoints 是每个查询的最大采样点数（默认 200）。
+	MaxDataPoints int `yaml:"max_data_points"`
 }
 
 // RetrievalConfig 是混合检索参数（文档 12.1 / 12.7）。
@@ -273,7 +277,7 @@ func Default() *Config {
 			FusionK:     60,
 			RerankTopN:  5,
 		},
-		Grafana: GrafanaConfig{TimeoutSeconds: 30, MaxPanels: 20},
+		Grafana: GrafanaConfig{TimeoutSeconds: 30, MaxPanels: 20, MaxQueries: 50, MaxDataPoints: 200},
 		Chunk:   ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
 		JWT:     JWTConfig{TTLHours: 72},
 		Task:    TaskConfig{PollIntervalSeconds: 2},
@@ -439,6 +443,12 @@ func (c *Config) GrafanaResolved() GrafanaConfig {
 	if out.MaxPanels <= 0 {
 		out.MaxPanels = 20
 	}
+	if out.MaxQueries <= 0 {
+		out.MaxQueries = 50
+	}
+	if out.MaxDataPoints <= 0 {
+		out.MaxDataPoints = 200
+	}
 	return out
 }
 
@@ -535,6 +545,8 @@ func applyEnv(c *Config) {
 	setCSV(&c.Grafana.AllowedHosts, "GRAFANA_ALLOWED_HOSTS")
 	setInt(&c.Grafana.TimeoutSeconds, "GRAFANA_TIMEOUT_SECONDS")
 	setInt(&c.Grafana.MaxPanels, "GRAFANA_MAX_PANELS")
+	setInt(&c.Grafana.MaxQueries, "GRAFANA_MAX_QUERIES")
+	setInt(&c.Grafana.MaxDataPoints, "GRAFANA_MAX_DATA_POINTS")
 	setInt(&c.Vision.RenderWidth, "VISION_RENDER_WIDTH")
 	setInt(&c.Vision.RenderHeight, "VISION_RENDER_HEIGHT")
 
