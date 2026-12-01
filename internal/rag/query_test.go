@@ -9,6 +9,7 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/llm"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rerank"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/vision"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 )
@@ -29,6 +30,25 @@ func (f *fakeReranker) Rerank(_ context.Context, _ string, docs []string, topN i
 }
 func (f *fakeReranker) Configured() bool { return f.configured }
 func (f *fakeReranker) Model() string    { return "fake" }
+
+// fakeLLM 只回显，用于覆盖 Stream 的事件顺序与引用拼装。
+type fakeLLM struct{}
+
+func (f *fakeLLM) Model() string    { return "fake" }
+func (f *fakeLLM) Configured() bool { return true }
+func (f *fakeLLM) Chat(_ context.Context, _ []llm.Message) (string, error) {
+	return "ok", nil
+}
+func (f *fakeLLM) ChatStream(_ context.Context, _ []llm.Message, onDelta func(string) error) error {
+	return onDelta("ok")
+}
+
+// fakeRetriever 返回固定召回结果。
+type fakeRetriever struct{ results []retrieval.Result }
+
+func (f *fakeRetriever) Search(_ context.Context, _ uuid.UUID, _ string, _ int) ([]retrieval.Result, error) {
+	return f.results, nil
+}
 
 func newResults(n int) []retrieval.Result {
 	out := make([]retrieval.Result, n)
@@ -105,5 +125,133 @@ func TestRerankSkipsSingleResult(t *testing.T) {
 	}
 	if rr.gotTopN != -1 {
 		t.Fatal("reranker should not be called for a single result")
+	}
+}
+
+func sampleObservation() Observation {
+	return Observation{
+		AttachmentID: uuid.New(),
+		Label:        "截图1",
+		Kind:         "image",
+		Status:       "done",
+		Evidence: &vision.Evidence{
+			Title:         "API Gateway p99 latency",
+			ChartType:     "line",
+			Metric:        "http_server_p99_latency_ms",
+			TimeRange:     "last 1h",
+			AnomalyWindow: "40-55 minutes ago",
+			PeakValue:     "800ms",
+			Threshold:     "300ms",
+			Series:        []vision.Series{{Name: "api-1", Points: []string{"51m=780ms"}}},
+			Facts:         []string{"p99 超过 SLO 阈值"},
+		},
+	}
+}
+
+func TestBuildMessagesIncludesObservationBlock(t *testing.T) {
+	messages := buildMessages(nil, "为什么延迟升高", nil, []Observation{sampleObservation()})
+	if len(messages) == 0 || messages[0].Role != "system" {
+		t.Fatalf("expected a system message, got %#v", messages)
+	}
+	system := messages[0].Content
+	for _, want := range []string{"观测证据", "[截图1]", "http_server_p99_latency_ms", "800ms", "40-55 minutes ago", "引用规则"} {
+		if !strings.Contains(system, want) {
+			t.Fatalf("system prompt missing %q:\n%s", want, system)
+		}
+	}
+}
+
+func TestBuildMessagesOmitsObservedBlockWithoutEvidence(t *testing.T) {
+	messages := buildMessages(nil, "普通问题", nil, nil)
+	if strings.Contains(messages[0].Content, "观测证据") {
+		t.Fatal("system prompt should not mention observation evidence when none was supplied")
+	}
+}
+
+func TestBuildMessagesMarksUnparsedScreenshot(t *testing.T) {
+	obs := Observation{Label: "截图1", Kind: "image", Status: "failed", Error: "vision: request failed"}
+	messages := buildMessages(nil, "分析一下", nil, []Observation{obs})
+	if !strings.Contains(messages[0].Content, "截图未能解析") {
+		t.Fatalf("expected a degradation hint, got:\n%s", messages[0].Content)
+	}
+}
+
+func TestObservationCitationsCarrySourceType(t *testing.T) {
+	obs := sampleObservation()
+	citations := observationCitations([]Observation{obs})
+	if len(citations) != 1 {
+		t.Fatalf("expected 1 citation, got %d", len(citations))
+	}
+	citation := citations[0]
+	if citation.SourceType != "observation" {
+		t.Fatalf("unexpected source type: %q", citation.SourceType)
+	}
+	if citation.AttachmentID == nil || *citation.AttachmentID != obs.AttachmentID {
+		t.Fatal("citation must reference the attachment id")
+	}
+	if citation.Label != "截图1" {
+		t.Fatalf("unexpected label: %q", citation.Label)
+	}
+	if !strings.Contains(citation.Snippet, "800ms") {
+		t.Fatalf("snippet should carry the peak value, got %q", citation.Snippet)
+	}
+}
+
+func TestObservationCitationsFallbackToLink(t *testing.T) {
+	obs := Observation{Label: "链接1", Kind: "link", SourceURL: "https://grafana.internal/d/abc"}
+	citations := observationCitations([]Observation{obs})
+	if len(citations) != 1 || citations[0].SourceType != "link" {
+		t.Fatalf("expected a link citation, got %#v", citations)
+	}
+	if citations[0].DocumentName != obs.SourceURL {
+		t.Fatalf("unexpected document name: %q", citations[0].DocumentName)
+	}
+}
+
+func TestAugmentQueryAddsEvidenceKeywords(t *testing.T) {
+	query := augmentQuery("为什么慢了", []Observation{sampleObservation()})
+	if !strings.Contains(query, "http_server_p99_latency_ms") {
+		t.Fatalf("query should include the metric name, got %q", query)
+	}
+	if !strings.HasPrefix(query, "为什么慢了") {
+		t.Fatalf("original question must stay first, got %q", query)
+	}
+	if augmentQuery("为什么慢了", nil) != "为什么慢了" {
+		t.Fatal("query should be unchanged without observations")
+	}
+}
+
+func TestStreamEmitsObservationCitations(t *testing.T) {
+	chatClient := &fakeLLM{}
+	retriever := &fakeRetriever{results: newResults(1)}
+	service := NewService(retriever, nil, chatClient, Config{}, zerolog.Nop())
+
+	var events []string
+	var cited []Citation
+	_, err := service.Stream(context.Background(), Query{
+		KnowledgeBaseID: uuid.New(),
+		Question:        "为什么慢了",
+		Observations:    []Observation{sampleObservation()},
+	}, func(event string, data any) error {
+		events = append(events, event)
+		if payload, ok := data.(citationsEvent); ok {
+			cited = payload.Citations
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Stream returned error: %v", err)
+	}
+	if len(events) == 0 || events[0] != "citations" {
+		t.Fatalf("citations must be emitted first, got %v", events)
+	}
+	hasObservation := false
+	for _, citation := range cited {
+		if citation.SourceType == "observation" {
+			hasObservation = true
+		}
+	}
+	if !hasObservation {
+		t.Fatalf("expected an observation citation, got %#v", cited)
 	}
 }

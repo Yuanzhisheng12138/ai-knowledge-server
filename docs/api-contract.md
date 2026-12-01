@@ -297,11 +297,37 @@ pending -> parsing -> chunking -> embedding -> ready
 
 ### POST /chat/sessions/{id}/messages（SSE）
 
-请求：
+请求（纯文本）：
 
 ```json
 {"content":"如何配置权限？"}
 ```
+
+请求（附带监控截图 / 面板链接，`attachments` 可选，最多 `VISION_MAX_IMAGES_PER_MESSAGE` 个，默认 3）：
+
+```json
+{
+  "content": "为什么支付接口延迟突然升高？",
+  "attachments": [
+    {
+      "kind": "image",
+      "filename": "grafana-p99.png",
+      "media_type": "image/png",
+      "data_base64": "iVBORw0KGgo..."
+    },
+    {
+      "kind": "link",
+      "url": "https://grafana.internal/d/abc/api-gateway?viewPanel=12"
+    }
+  ]
+}
+```
+
+`content` 与 `attachments` 至少填写一个；仅附件时服务端会补一句默认提问。
+`data_base64` 支持裸 base64 或 `data:image/png;base64,...` 形式；实际类型以文件魔数为准，
+仅接受 PNG / JPEG / WebP / GIF，单张上限 `VISION_MAX_IMAGE_BYTES`（默认 8 MiB）。
+`kind=link` 默认只作为文本来源；仅当 `VISION_ALLOW_LINK_FETCH=true` 且主机命中
+`VISION_ALLOWED_HOSTS` 时才会下载成图片再走视觉解析。
 
 响应头：
 
@@ -314,8 +340,11 @@ Connection: keep-alive
 服务端按以下顺序推送事件（事件名与 data 结构固定）：
 
 ```
+event: attachments
+data: {"message_id":"uuid","attachments":[{"id":"uuid","kind":"image","label":"截图1","ocr_status":"done","evidence":{"metric":"http_server_p99_latency_ms","anomaly_window":"40-55 minutes ago","peak_value":"800ms","threshold":"300ms","facts":["p99 超过 SLO 阈值"]}}]}
+
 event: citations
-data: {"citations":[{"document_id":"uuid","document_name":"guide.pdf","chunk_id":"uuid","page":3,"snippet":"...","score":0.82}]}
+data: {"citations":[{"document_id":"uuid","document_name":"guide.pdf","chunk_id":"uuid","page":3,"snippet":"...","score":0.82},{"attachment_id":"uuid","source_type":"observation","label":"截图1","document_name":"API Gateway p99 latency","snippet":"指标：http_server_p99_latency_ms；峰值：800ms"}]}
 
 event: delta
 data: {"content":"根据"}
@@ -336,7 +365,11 @@ data: {"message":"...错误说明..."}
 
 说明：
 
+- `attachments` 仅在请求附带附件时推送，早于 `citations`；视觉解析失败不会中断对话，
+  `ocr_status` 会为 `failed`/`skipped` 并带上 `ocr_error`。
 - `citations` 在生成开始前推送一次；无检索结果时 `citations` 为空数组。
+- `citations[].source_type`：`document`（文档片段）| `observation`（截图证据）| `link`（未解析的面板链接）。
+  非 `document` 时不带 `document_id`/`chunk_id`/`score`，改用 `attachment_id` + `label` 定位。
 - 引用链路：向量 + 关键词混合召回 -> RRF 融合 -> 重排取 `RETRIEVAL_RERANK_TOP_N`（默认 5）条作为 citations；
   `RERANK_REQUIRED=false`（默认）时重排失败降级为融合顺序。
 - `citations[].page` 为 1 基页码，无页码信息时为 `null`（JSON `null`，不是 0）。
@@ -344,6 +377,11 @@ data: {"message":"...错误说明..."}
 - `done` 表示回答已持久化，`message_id` 可用于刷新消息列表。
 - 服务端会先保存用户消息再开始流式输出。
 - 客户端断开时，服务端尽力保存已生成的部分回答。
+
+### GET /attachments/{id}/content
+
+返回附件原图（需鉴权），`Content-Type` 为图片实际类型。
+前端用 `fetch` + `Authorization` 头取回后转 object URL，避免把 token 放进 URL。
 
 ## Parser 服务契约（Server 作为调用方）
 

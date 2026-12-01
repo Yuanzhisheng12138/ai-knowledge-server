@@ -9,6 +9,8 @@ import (
 
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/model"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/observation"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/vision"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -25,35 +27,57 @@ type Session struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
-// Citation 是消息引用的文档片段。
+// Citation 是消息引用的来源。
 type Citation struct {
-	DocumentID   uuid.UUID `json:"document_id"`
-	DocumentName string    `json:"document_name"`
-	ChunkID      uuid.UUID `json:"chunk_id"`
+	DocumentID   uuid.UUID  `json:"document_id"`
+	DocumentName string     `json:"document_name"`
+	ChunkID      uuid.UUID  `json:"chunk_id"`
+	AttachmentID *uuid.UUID `json:"attachment_id,omitempty"`
+	// SourceType 为 document / observation / link。
+	SourceType string `json:"source_type"`
+	Label      string `json:"label,omitempty"`
 	// Page 为 1 基页码；无页码信息时为 nil（JSON null）。
 	Page    *int    `json:"page"`
 	Snippet string  `json:"snippet"`
 	Score   float64 `json:"score"`
 }
 
+// Attachment 是消息附带的观测证据视图。
+type Attachment struct {
+	ID        uuid.UUID        `json:"id"`
+	Kind      string           `json:"kind"`
+	Label     string           `json:"label"`
+	Filename  string           `json:"filename"`
+	MimeType  string           `json:"mime_type"`
+	SourceURL string           `json:"source_url"`
+	OCRStatus string           `json:"ocr_status"`
+	OCRModel  string           `json:"ocr_model"`
+	OCRError  string           `json:"ocr_error"`
+	Evidence  *vision.Evidence `json:"evidence"`
+	// HasImage 为 true 表示可通过 GET /api/v1/attachments/{id}/content 取回原图。
+	HasImage bool `json:"has_image"`
+}
+
 // Message 是消息视图。
 type Message struct {
-	ID        uuid.UUID  `json:"id"`
-	Role      string     `json:"role"`
-	Content   string     `json:"content"`
-	Citations []Citation `json:"citations"`
-	CreatedAt time.Time  `json:"created_at"`
+	ID          uuid.UUID    `json:"id"`
+	Role        string       `json:"role"`
+	Content     string       `json:"content"`
+	Citations   []Citation   `json:"citations"`
+	Attachments []Attachment `json:"attachments"`
+	CreatedAt   time.Time    `json:"created_at"`
 }
 
 // Service 提供会话与消息业务逻辑。
 type Service struct {
-	db *gorm.DB
-	kb *knowledge.Service
+	db  *gorm.DB
+	kb  *knowledge.Service
+	obs *observation.Service
 }
 
-// NewService 创建聊天服务。
-func NewService(db *gorm.DB, kb *knowledge.Service) *Service {
-	return &Service{db: db, kb: kb}
+// NewService 创建聊天服务。obs 可为 nil（不启用观测证据）。
+func NewService(db *gorm.DB, kb *knowledge.Service, obs *observation.Service) *Service {
+	return &Service{db: db, kb: kb, obs: obs}
 }
 
 // CreateSession 在知识库下创建会话。
@@ -124,15 +148,20 @@ func (s *Service) Messages(ctx context.Context, userID, convID uuid.UUID) ([]Mes
 	if err != nil {
 		return nil, err
 	}
+	attachments, err := s.loadAttachments(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
 
 	items := make([]Message, 0, len(rows))
 	for _, m := range rows {
 		items = append(items, Message{
-			ID:        m.ID,
-			Role:      m.Role,
-			Content:   m.Content,
-			Citations: citations[m.ID],
-			CreatedAt: m.CreatedAt,
+			ID:          m.ID,
+			Role:        m.Role,
+			Content:     m.Content,
+			Citations:   citations[m.ID],
+			Attachments: attachments[m.ID],
+			CreatedAt:   m.CreatedAt,
 		})
 	}
 	return items, nil
@@ -163,10 +192,17 @@ func (s *Service) AddAssistantMessage(ctx context.Context, convID uuid.UUID, con
 			return err
 		}
 		for _, c := range citations {
+			sourceType := c.SourceType
+			if sourceType == "" {
+				sourceType = model.CitationSourceDocument
+			}
 			row := &model.MessageCitation{
 				MessageID:    msg.ID,
 				DocumentID:   c.DocumentID,
 				ChunkID:      c.ChunkID,
+				AttachmentID: c.AttachmentID,
+				SourceType:   sourceType,
+				Label:        c.Label,
 				DocumentName: c.DocumentName,
 				Page:         pageValue(c.Page),
 				Snippet:      c.Snippet,
@@ -228,12 +264,62 @@ func (s *Service) loadCitations(ctx context.Context, messages []model.Message) (
 			DocumentID:   c.DocumentID,
 			DocumentName: c.DocumentName,
 			ChunkID:      c.ChunkID,
+			AttachmentID: c.AttachmentID,
+			SourceType:   citationSourceType(c.SourceType),
+			Label:        c.Label,
 			Page:         pagePtr(c.Page),
 			Snippet:      c.Snippet,
 			Score:        c.Score,
 		})
 	}
 	return out, nil
+}
+
+// loadAttachments 加载消息附带的观测证据。未启用观测证据时返回空映射。
+func (s *Service) loadAttachments(ctx context.Context, messages []model.Message) (map[uuid.UUID][]Attachment, error) {
+	out := make(map[uuid.UUID][]Attachment, len(messages))
+	for _, m := range messages {
+		out[m.ID] = []Attachment{}
+	}
+	if s.obs == nil || len(messages) == 0 {
+		return out, nil
+	}
+
+	ids := make([]uuid.UUID, 0, len(messages))
+	for _, m := range messages {
+		ids = append(ids, m.ID)
+	}
+	records, err := s.obs.Load(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for messageID, items := range records {
+		views := make([]Attachment, 0, len(items))
+		for _, item := range items {
+			views = append(views, Attachment{
+				ID:        item.ID,
+				Kind:      item.Kind,
+				Label:     item.Label,
+				Filename:  item.Filename,
+				MimeType:  item.MimeType,
+				SourceURL: item.SourceURL,
+				OCRStatus: item.OCRStatus,
+				OCRModel:  item.OCRModel,
+				OCRError:  item.OCRError,
+				Evidence:  item.Evidence,
+				HasImage:  item.HasImage,
+			})
+		}
+		out[messageID] = views
+	}
+	return out, nil
+}
+
+func citationSourceType(value string) string {
+	if value == "" {
+		return model.CitationSourceDocument
+	}
+	return value
 }
 
 // pagePtr 把数据库中的 0（无页码）转换为 nil，其余页码保持 1 基。

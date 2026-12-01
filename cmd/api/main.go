@@ -21,10 +21,12 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/llm"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/logging"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/observation"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rag"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rerank"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/storage"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/vision"
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
 )
@@ -99,9 +101,22 @@ func main() {
 		log.Info().Msg("RERANK_BASE_URL is empty, rerank step is skipped")
 	}
 
+	visionCfg := cfg.VisionResolved()
+	visionAnalyzer := vision.NewOpenAI(visionCfg, &http.Client{Timeout: cfg.VisionTimeout()})
+	switch {
+	case !visionAnalyzer.Configured():
+		log.Warn().Msg("视觉模型未配置（VISION_BASE_URL / VISION_MODEL 为空），提问附带的截图会被保存但不会解析")
+	default:
+		log.Info().
+			Str("model", visionAnalyzer.Model()).
+			Bool("link_fetch", visionCfg.AllowLinkFetch).
+			Msg("vision analyzer enabled for chat screenshots")
+	}
+	observationService := observation.NewService(gormDB, store, visionAnalyzer, visionCfg, log)
+
 	kbService := knowledge.NewService(gormDB)
 	docService := document.NewService(gormDB, store, kbService, document.DefaultMaxUploadBytes)
-	chatService := chat.NewService(gormDB, kbService)
+	chatService := chat.NewService(gormDB, kbService, observationService)
 	retrievalService := retrieval.NewService(gormDB, embedder, retrieval.Config{
 		VectorTopK:  cfg.Retrieval.VectorTopK,
 		KeywordTopK: cfg.Retrieval.KeywordTopK,
@@ -114,15 +129,16 @@ func main() {
 	}, log)
 
 	router := api.NewRouter(api.Deps{
-		Config:    cfg,
-		Log:       log,
-		DB:        gormDB,
-		Auth:      auth.NewManager(cfg.JWT.Secret, cfg.JWTTTL()),
-		Knowledge: kbService,
-		Documents: docService,
-		Retrieval: retrievalService,
-		RAG:       ragService,
-		Chat:      chatService,
+		Config:       cfg,
+		Log:          log,
+		DB:           gormDB,
+		Auth:         auth.NewManager(cfg.JWT.Secret, cfg.JWTTTL()),
+		Knowledge:    kbService,
+		Documents:    docService,
+		Retrieval:    retrievalService,
+		RAG:          ragService,
+		Chat:         chatService,
+		Observations: observationService,
 	})
 
 	srv := &http.Server{

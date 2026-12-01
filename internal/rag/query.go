@@ -3,11 +3,14 @@ package rag
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/llm"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/model"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rerank"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/vision"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 )
@@ -17,15 +20,32 @@ const (
 	maxContextRunes     = 6000
 )
 
-// Citation 是回答引用的文档片段。
+// Citation 是回答引用的来源。
+//
+// SourceType 为 document 时指向文档片段；为 observation / link 时表示
+// 引用了用户随问题提交的监控截图或面板链接（此时用 AttachmentID + Label 定位）。
 type Citation struct {
-	DocumentID   uuid.UUID `json:"document_id"`
-	DocumentName string    `json:"document_name"`
-	ChunkID      uuid.UUID `json:"chunk_id"`
+	DocumentID   uuid.UUID  `json:"document_id"`
+	DocumentName string     `json:"document_name"`
+	ChunkID      uuid.UUID  `json:"chunk_id"`
+	AttachmentID *uuid.UUID `json:"attachment_id,omitempty"`
+	SourceType   string     `json:"source_type"`
+	Label        string     `json:"label,omitempty"`
 	// Page 为 1 基页码；无页码信息时为 nil（JSON null）。
 	Page    *int    `json:"page"`
 	Snippet string  `json:"snippet"`
 	Score   float64 `json:"score"`
+}
+
+// Observation 是随问题提交的一条观测证据（监控截图或面板链接）。
+type Observation struct {
+	AttachmentID uuid.UUID
+	Label        string
+	Kind         string
+	SourceURL    string
+	Status       string
+	Error        string
+	Evidence     *vision.Evidence
 }
 
 // Query 是一次问答请求。
@@ -33,6 +53,8 @@ type Query struct {
 	KnowledgeBaseID uuid.UUID
 	Question        string
 	History         []llm.Message
+	// Observations 是本次提问附带的观测证据；为空时行为与纯文本问答一致。
+	Observations []Observation
 }
 
 // Answer 是问答结果。
@@ -88,13 +110,16 @@ func (s *Service) Stream(ctx context.Context, q Query, emit Emitter) (*Answer, e
 		return nil, fmt.Errorf("rag: llm client is not configured")
 	}
 
+	// 观测证据里的指标名 / 实例名也要参与召回，才能匹配到对应的值班手册。
+	searchQuery := augmentQuery(q.Question, q.Observations)
+
 	// limit=0 表示返回全部融合候选，交由重排按 RETRIEVAL_RERANK_TOP_N 截断。
-	results, err := s.retriever.Search(ctx, q.KnowledgeBaseID, q.Question, 0)
+	results, err := s.retriever.Search(ctx, q.KnowledgeBaseID, searchQuery, 0)
 	if err != nil {
 		return nil, fmt.Errorf("rag: retrieve: %w", err)
 	}
 
-	results, err = s.rerank(ctx, q.Question, results)
+	results, err = s.rerank(ctx, searchQuery, results)
 	if err != nil {
 		return nil, err
 	}
@@ -102,24 +127,26 @@ func (s *Service) Stream(ctx context.Context, q Query, emit Emitter) (*Answer, e
 		results = results[:maxContextCitations]
 	}
 
-	citations := make([]Citation, 0, len(results))
+	citations := make([]Citation, 0, len(results)+len(q.Observations))
 	for _, r := range results {
 		citations = append(citations, Citation{
 			DocumentID:   r.DocumentID,
 			DocumentName: r.DocumentName,
 			ChunkID:      r.ChunkID,
+			SourceType:   model.CitationSourceDocument,
 			Page:         r.Page,
 			Snippet:      truncateRunes(r.Content, 200),
 			Score:        r.Score,
 		})
 	}
+	citations = append(citations, observationCitations(q.Observations)...)
 
 	if err := emit("citations", citationsEvent{Citations: citations}); err != nil {
 		return nil, err
 	}
 
 	var answer strings.Builder
-	err = s.llm.ChatStream(ctx, buildMessages(q.History, q.Question, results), func(delta string) error {
+	err = s.llm.ChatStream(ctx, buildMessages(q.History, q.Question, results, q.Observations), func(delta string) error {
 		answer.WriteString(delta)
 		return emit("delta", deltaEvent{Content: delta})
 	})
@@ -178,7 +205,7 @@ func (s *Service) rerank(ctx context.Context, question string, results []retriev
 	return out, nil
 }
 
-func buildMessages(history []llm.Message, question string, results []retrieval.Result) []llm.Message {
+func buildMessages(history []llm.Message, question string, results []retrieval.Result, observations []Observation) []llm.Message {
 	system := "你是一个知识库问答助手。请优先依据提供的参考资料回答；资料不足时要明确说明，不要编造。"
 
 	if len(results) == 0 {
@@ -203,6 +230,10 @@ func buildMessages(history []llm.Message, question string, results []retrieval.R
 		system += b.String()
 	}
 
+	if block := buildObservationBlock(observations); block != "" {
+		system += block
+	}
+
 	messages := []llm.Message{{Role: "system", Content: system}}
 	start := len(history) - 6
 	if start < 0 {
@@ -216,4 +247,211 @@ func buildMessages(history []llm.Message, question string, results []retrieval.R
 	}
 	messages = append(messages, llm.Message{Role: "user", Content: question})
 	return messages
+}
+
+// buildObservationBlock 把截图抽取出的事实渲染成 system prompt 里的「观测证据」段落。
+//
+// 明确告知模型这些是结构化事实且可能存在「未标注」，避免它把缺失值当成 0 或自行补全。
+func buildObservationBlock(observations []Observation) string {
+	if len(observations) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("\n\n观测证据（来自用户随问题提交的监控截图，已由视觉模型抽取；")
+	b.WriteString("数值以这里为准，标注为「未标注」的表示图上没有该信息，不要推测）：")
+
+	for _, obs := range observations {
+		label := obs.Label
+		if label == "" {
+			label = "证据"
+		}
+
+		if obs.Kind == model.AttachmentKindLink && obs.Evidence == nil {
+			fmt.Fprintf(&b, "\n[%s] 面板链接：%s（未解析成数据，仅作为来源参考）", label, obs.SourceURL)
+			continue
+		}
+		if obs.Evidence == nil {
+			fmt.Fprintf(&b, "\n[%s] 截图未能解析（%s），如需依据请向用户确认。", label, truncateRunes(obs.Error, 120))
+			continue
+		}
+
+		e := obs.Evidence
+		fmt.Fprintf(&b, "\n[%s] %s", label, firstNonEmpty(e.Title, e.Metric, "监控截图"))
+		field := func(name, value string) {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				return
+			}
+			fmt.Fprintf(&b, "；%s：%s", name, value)
+		}
+		field("类型", e.ChartType)
+		field("指标", e.Metric)
+		field("单位", e.Units)
+		field("时间范围", e.TimeRange)
+		field("异常区间", e.AnomalyWindow)
+		field("峰值", e.PeakValue)
+		field("阈值", e.Threshold)
+
+		if len(e.Series) > 0 {
+			b.WriteString("\n  序列：")
+			for i, series := range e.Series {
+				if i >= 5 {
+					break
+				}
+				if i > 0 {
+					b.WriteString("；")
+				}
+				fmt.Fprintf(&b, "%s=%s", series.Name, truncateRunes(strings.Join(series.Points, ","), 160))
+			}
+		}
+		if len(e.Table) > 0 {
+			b.WriteString("\n  表格：")
+			for i, row := range e.Table {
+				if i >= 10 {
+					b.WriteString("；…")
+					break
+				}
+				if i > 0 {
+					b.WriteString("；")
+				}
+				b.WriteString(renderRow(row))
+			}
+		}
+		if len(e.Facts) > 0 {
+			b.WriteString("\n  事实：")
+			b.WriteString(strings.Join(e.Facts, "；"))
+		}
+		if strings.TrimSpace(e.PromQL) != "" {
+			fmt.Fprintf(&b, "\n  等价查询：%s", e.PromQL)
+		}
+		if strings.TrimSpace(e.Notes) != "" {
+			fmt.Fprintf(&b, "\n  解析备注：%s", e.Notes)
+		}
+	}
+
+	b.WriteString("\n\n引用规则：使用观测证据时请用它的标签（如「截图1」）说明依据；")
+	b.WriteString("如果观测证据与知识库资料冲突，要指出冲突并说明你采信哪一个。")
+	return b.String()
+}
+
+// observationCitations 把本次使用的观测证据转成引用条目，与文档引用同列表展示。
+func observationCitations(observations []Observation) []Citation {
+	out := make([]Citation, 0, len(observations))
+	for _, obs := range observations {
+		label := obs.Label
+		if label == "" {
+			label = "证据"
+		}
+		attachmentID := obs.AttachmentID
+
+		citation := Citation{
+			AttachmentID: &attachmentID,
+			Label:        label,
+		}
+
+		if obs.Evidence != nil {
+			citation.SourceType = model.CitationSourceObservation
+			citation.DocumentName = firstNonEmpty(obs.Evidence.Title, obs.Evidence.Metric, "监控截图")
+			citation.Snippet = compactEvidence(obs.Evidence)
+			out = append(out, citation)
+			continue
+		}
+
+		// 链接或解析失败的截图：保留来源说明，便于人工回看。
+		citation.SourceType = model.CitationSourceLink
+		citation.DocumentName = firstNonEmpty(obs.SourceURL, obs.Label, "面板链接")
+		citation.Snippet = firstNonEmpty(obs.Error, "未解析成结构化数据，仅作为来源参考")
+
+		out = append(out, citation)
+	}
+	return out
+}
+
+// augmentQuery 把观测证据中的关键标识拼进检索语句，提升命中值班手册的概率。
+func augmentQuery(question string, observations []Observation) string {
+	keywords := make([]string, 0, 8)
+	seen := make(map[string]struct{})
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || len([]rune(value)) > 60 {
+			return
+		}
+		if _, ok := seen[value]; ok {
+			return
+		}
+		seen[value] = struct{}{}
+		keywords = append(keywords, value)
+	}
+
+	for _, obs := range observations {
+		if obs.Evidence == nil {
+			continue
+		}
+		add(obs.Evidence.Metric)
+		for _, series := range obs.Evidence.Series {
+			add(series.Name)
+		}
+		for _, row := range obs.Evidence.Table {
+			for _, value := range row {
+				add(value)
+			}
+		}
+		for _, fact := range obs.Evidence.Facts {
+			add(fact)
+		}
+	}
+
+	if len(keywords) == 0 {
+		return question
+	}
+	if len(keywords) > 6 {
+		keywords = keywords[:6]
+	}
+	return strings.TrimSpace(question + " " + strings.Join(keywords, " "))
+}
+
+// compactEvidence 生成一句话证据摘要（用于引用折叠面板）。
+func compactEvidence(e *vision.Evidence) string {
+	parts := make([]string, 0, 5)
+	appendField := func(name, value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		parts = append(parts, name+"："+value)
+	}
+	appendField("指标", e.Metric)
+	appendField("异常区间", e.AnomalyWindow)
+	appendField("峰值", e.PeakValue)
+	appendField("阈值", e.Threshold)
+	if len(e.Facts) > 0 {
+		parts = append(parts, "事实："+strings.Join(e.Facts, "；"))
+	}
+	if len(parts) == 0 {
+		return "（已解析，但未抽取到关键字段）"
+	}
+	return truncateRunes(strings.Join(parts, "；"), 400)
+}
+
+func renderRow(row map[string]string) string {
+	keys := make([]string, 0, len(row))
+	for key := range row {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+"="+row[key])
+	}
+	return strings.Join(parts, ",")
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }

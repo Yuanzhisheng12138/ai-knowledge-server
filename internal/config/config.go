@@ -25,6 +25,7 @@ type Config struct {
 	S3        S3Config        `yaml:"s3"`
 	Parser    ParserConfig    `yaml:"parser"`
 	LLM       LLMConfig       `yaml:"llm"`
+	Vision    VisionConfig    `yaml:"vision"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Rerank    RerankConfig    `yaml:"rerank"`
 	Retrieval RetrievalConfig `yaml:"retrieval"`
@@ -172,6 +173,28 @@ type RerankConfig struct {
 	TimeoutSeconds int  `yaml:"timeout_seconds"`
 }
 
+// VisionConfig 决定「监控截图 -> 结构化观测证据」的视觉模型接入方式。
+//
+// BaseURL / APIKey 留空时自动回落到 LLM 的配置：多数 OpenAI 兼容网关
+// 同时提供多模态模型，无需重复配置地址与密钥。
+type VisionConfig struct {
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	// Model 是多模态模型名，默认 qwen3.5-ocr（可解析图表与表格并输出 JSON）。
+	Model string `yaml:"model"`
+	// MaxImageBytes 是单张图片体积上限（默认 8 MiB）。
+	MaxImageBytes int64 `yaml:"max_image_bytes"`
+	// MaxImagesPerMessage 是单条提问允许附带的截图数量（默认 3）。
+	MaxImagesPerMessage int `yaml:"max_images_per_message"`
+	// TimeoutSeconds 是单次视觉调用超时（默认 60 秒）。
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// AllowLinkFetch 为 true 时，面板链接会被下载成图片再走视觉解析。
+	// 关闭时链接只作为文本参考传给对话模型，避免服务端发起任意请求。
+	AllowLinkFetch bool `yaml:"allow_link_fetch"`
+	// AllowedHosts 是链接下载的主机白名单（支持子域，如 grafana.example.com）。
+	AllowedHosts []string `yaml:"allowed_hosts"`
+}
+
 // RetrievalConfig 是混合检索参数（文档 12.1 / 12.7）。
 type RetrievalConfig struct {
 	VectorTopK  int `yaml:"vector_top_k"`
@@ -218,6 +241,12 @@ func Default() *Config {
 			TimeoutSeconds: 30,
 		},
 		Rerank: RerankConfig{TimeoutSeconds: 30},
+		Vision: VisionConfig{
+			Model:               "qwen3.5-ocr",
+			MaxImageBytes:       8 << 20,
+			MaxImagesPerMessage: 3,
+			TimeoutSeconds:      60,
+		},
 		Retrieval: RetrievalConfig{
 			VectorTopK:  30,
 			KeywordTopK: 30,
@@ -344,6 +373,38 @@ func (c *Config) RerankTimeout() time.Duration {
 	return secondsOrDefault(c.Rerank.TimeoutSeconds, 30)
 }
 
+// VisionResolved 返回补齐回落值后的视觉配置。
+//
+// BaseURL / APIKey 未单独配置时复用 LLM 的取值：同一个 OpenAI 兼容网关
+// 通常同时暴露对话模型与多模态模型。
+func (c *Config) VisionResolved() VisionConfig {
+	out := c.Vision
+	if strings.TrimSpace(out.BaseURL) == "" {
+		out.BaseURL = c.LLM.BaseURL
+	}
+	if strings.TrimSpace(out.APIKey) == "" {
+		out.APIKey = c.LLM.APIKey
+	}
+	if strings.TrimSpace(out.Model) == "" {
+		out.Model = "qwen3.5-ocr"
+	}
+	if out.MaxImageBytes <= 0 {
+		out.MaxImageBytes = 8 << 20
+	}
+	if out.MaxImagesPerMessage <= 0 {
+		out.MaxImagesPerMessage = 3
+	}
+	if out.TimeoutSeconds <= 0 {
+		out.TimeoutSeconds = 60
+	}
+	return out
+}
+
+// VisionTimeout 返回视觉解析调用超时。
+func (c *Config) VisionTimeout() time.Duration {
+	return time.Duration(c.VisionResolved().TimeoutSeconds) * time.Second
+}
+
 // TaskPollInterval 返回任务轮询间隔。
 func (c *Config) TaskPollInterval() time.Duration {
 	return secondsOrDefault(c.Task.PollIntervalSeconds, 2)
@@ -420,6 +481,15 @@ func applyEnv(c *Config) {
 	}
 	setInt(&c.Rerank.TimeoutSeconds, "RERANK_TIMEOUT_SECONDS")
 
+	setString(&c.Vision.BaseURL, "VISION_BASE_URL")
+	setString(&c.Vision.APIKey, "VISION_API_KEY")
+	setString(&c.Vision.Model, "VISION_MODEL")
+	setInt64(&c.Vision.MaxImageBytes, "VISION_MAX_IMAGE_BYTES")
+	setInt(&c.Vision.MaxImagesPerMessage, "VISION_MAX_IMAGES_PER_MESSAGE")
+	setInt(&c.Vision.TimeoutSeconds, "VISION_TIMEOUT_SECONDS")
+	setBool(&c.Vision.AllowLinkFetch, "VISION_ALLOW_LINK_FETCH")
+	setCSV(&c.Vision.AllowedHosts, "VISION_ALLOWED_HOSTS")
+
 	setInt(&c.Retrieval.VectorTopK, "RETRIEVAL_VECTOR_TOP_K")
 	setInt(&c.Retrieval.KeywordTopK, "RETRIEVAL_KEYWORD_TOP_K")
 	setInt(&c.Retrieval.FusionK, "RETRIEVAL_FUSION_K")
@@ -462,4 +532,45 @@ func setInt(dst *int, key string) {
 		return
 	}
 	*dst = n
+}
+
+func setInt64(dst *int64, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return
+	}
+	*dst = n
+}
+
+func setBool(dst *bool, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		return
+	}
+	*dst = b
+}
+
+// setCSV 解析逗号分隔的列表，忽略空项。
+func setCSV(dst *[]string, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	items := make([]string, 0, 4)
+	for _, part := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			items = append(items, trimmed)
+		}
+	}
+	if len(items) > 0 {
+		*dst = items
+	}
 }

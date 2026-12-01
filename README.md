@@ -175,6 +175,14 @@ Makefile
 | `RETRIEVAL_KEYWORD_TOP_K` | 关键词召回条数 | `30` |
 | `RETRIEVAL_FUSION_K` | RRF 融合常数 k | `60` |
 | `RETRIEVAL_RERANK_TOP_N` | 融合后交给重排保留的条数 | `5` |
+| `VISION_BASE_URL` | 视觉模型地址（含 `/v1`）；为空时回落到 `LLM_BASE_URL` | 空 |
+| `VISION_API_KEY` | 视觉模型密钥；为空时回落到 `LLM_API_KEY` | 空 |
+| `VISION_MODEL` | 多模态模型名，需能读图并输出 JSON（如 `qwen3.5-ocr`） | `qwen3.5-ocr` |
+| `VISION_MAX_IMAGE_BYTES` | 单张截图体积上限 | `8388608` |
+| `VISION_MAX_IMAGES_PER_MESSAGE` | 单条提问允许的附件数量 | `3` |
+| `VISION_TIMEOUT_SECONDS` | 单次视觉解析超时 | `60` |
+| `VISION_ALLOW_LINK_FETCH` | `true` 时把面板链接下载成图片再解析（需配合白名单） | `false` |
+| `VISION_ALLOWED_HOSTS` | 链接下载主机白名单，逗号分隔，支持子域 | 空 |
 | `CHUNK_SIZE_TOKENS` | 单块 token 预算（结构化切分，跨段落累积到接近该值） | `512` |
 | `CHUNK_OVERLAP_TOKENS` | 同一标题段落内部切分时的重叠 token 预算 | `64` |
 | `CHUNK_MAX_RUNES` | 高级覆盖：>0 时按 rune 切分，忽略 token 预算 | `0` |
