@@ -64,7 +64,7 @@ func New(cfg config.GrafanaConfig) *Client {
 	}
 	maxPanels := cfg.MaxPanels
 	if maxPanels <= 0 {
-		maxPanels = 12
+		maxPanels = 20
 	}
 	return &Client{
 		token:     strings.TrimSpace(cfg.Token),
@@ -220,7 +220,7 @@ func (c *Client) Evidence(ctx context.Context, rawURL, question string) (*vision
 		return nil, err
 	}
 
-	queries, panelTitles, panelOrder := c.buildQueries(dash, link)
+	queries, panelTitles, panelOrder := c.buildQueries(dash, link, question)
 	if len(queries) == 0 {
 		return nil, fmt.Errorf("grafana: dashboard %s has no queryable panels", link.DashboardUID)
 	}
@@ -265,17 +265,30 @@ func (c *Client) getJSON(ctx context.Context, endpoint string, out any) error {
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// buildQueries 把面板 target 展开成 ds/query 请求，替换模板变量与时间范围。
-func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink) ([]queryRequest, map[string]string, []string) {
-	titles := map[string]string{}
-	order := make([]string, 0, 16)
-	queries := make([]queryRequest, 0, 16)
+// panelCandidate 是 buildQueries 内部排序用的候选面板。
+type panelCandidate struct {
+	panel   panel
+	path    string
+	section string
+	order   int
+	rank    int
+	// quality 越小越优先：0 关键指标，1 普通，2 元信息（型号/版本/个数…）。
+	quality int
+}
 
-	var walk func(panels []panel)
-	walk = func(panels []panel) {
+// buildQueries 把面板 target 展开成 ds/query 请求，替换模板变量与时间范围。
+//
+// 面板可能很多（大型 dashboard 上百个），但单次取证只需要与问题相关的部分：
+// 先保证每个设备分区（EMS/PCS/BMS/水冷…）至少取一个面板，再按
+// 「问题命中优先 + 原始顺序」补足到 MaxPanels。
+func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question string) ([]queryRequest, map[string]string, []string) {
+	candidates := make([]panelCandidate, 0, 32)
+	index := 0
+	var walk func(panels []panel, parent string)
+	walk = func(panels []panel, parent string) {
 		for _, p := range panels {
 			if len(p.Panels) > 0 {
-				walk(p.Panels)
+				walk(p.Panels, joinPath(parent, p.Title))
 				continue
 			}
 			if p.Type == "row" || len(p.Targets) == 0 {
@@ -284,45 +297,172 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink) ([]query
 			if link.PanelID > 0 && p.ID != link.PanelID {
 				continue
 			}
-			if len(titles) >= c.maxPanels {
-				continue
-			}
-			for _, t := range p.Targets {
-				if t.Hide {
-					continue
-				}
-				query := strings.TrimSpace(t.Query)
-				if t.Expr != "" {
-					query = strings.TrimSpace(t.Expr)
-				}
-				if query == "" || len(t.Datasource) == 0 {
-					continue
-				}
-				refID := t.RefID
-				if refID == "" {
-					refID = fmt.Sprintf("Q%d", len(queries)+1)
-				}
-				// refId 在单次请求内必须唯一。
-				refID = fmt.Sprintf("%s_%d", refID, len(queries)+1)
-				titles[refID] = panelTitle(p)
-
-				queries = append(queries, queryRequest{
-					RefID:         refID,
-					Datasource:    t.Datasource,
-					Query:         substitute(query, link),
-					Expr:          substitute(t.Expr, link),
-					Format:        t.Format,
-					IntervalMs:    300000,
-					MaxDataPoints: 200,
-				})
-				if _, ok := titles[panelTitle(p)]; !ok {
-					order = append(order, refID)
-				}
-			}
+			path := joinPath(parent, p.Title)
+			candidates = append(candidates, panelCandidate{
+				panel:   p,
+				path:    path,
+				section: sectionOf(parent),
+				order:   index,
+				rank:    relevance(path, question),
+				quality: qualityRank(path),
+			})
+			index++
 		}
 	}
-	walk(dash.Dashboard.Panels)
+	walk(dash.Dashboard.Panels, "")
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank < candidates[j].rank
+		}
+		if candidates[i].quality != candidates[j].quality {
+			return candidates[i].quality < candidates[j].quality
+		}
+		return candidates[i].order < candidates[j].order
+	})
+	candidates = pickPanels(candidates, c.maxPanels)
+
+	titles := map[string]string{}
+	order := make([]string, 0, len(candidates))
+	queries := make([]queryRequest, 0, len(candidates))
+	// 单次取证的查询上限：面板很多时宁可少取几个，也要保证首字不被拖到几十秒。
+	const maxQueriesPerFetch = 50
+	for _, item := range candidates {
+		if len(queries) >= maxQueriesPerFetch {
+			break
+		}
+		for _, t := range item.panel.Targets {
+			if len(queries) >= maxQueriesPerFetch {
+				break
+			}
+			if t.Hide {
+				continue
+			}
+			query := strings.TrimSpace(t.Query)
+			if t.Expr != "" {
+				query = strings.TrimSpace(t.Expr)
+			}
+			if query == "" || len(t.Datasource) == 0 {
+				continue
+			}
+			refID := t.RefID
+			if refID == "" {
+				refID = "Q"
+			}
+			// refId 在单次请求内必须唯一。
+			refID = fmt.Sprintf("%s_%d", refID, len(queries)+1)
+			titles[refID] = firstNonEmpty(item.panel.Title, item.path, fmt.Sprintf("面板%d", item.panel.ID))
+			order = append(order, refID)
+
+			queries = append(queries, queryRequest{
+				RefID:         refID,
+				Datasource:    t.Datasource,
+				Query:         substitute(query, link),
+				Expr:          substitute(t.Expr, link),
+				Format:        t.Format,
+				IntervalMs:    300000,
+				MaxDataPoints: 200,
+			})
+		}
+	}
 	return queries, titles, order
+}
+
+// pickPanels 先按分区各取一个，再按相关度顺序补足，避免只看 EMS 而漏掉 PCS/BMS。
+func pickPanels(candidates []panelCandidate, limit int) []panelCandidate {
+	if limit <= 0 || len(candidates) <= limit {
+		return candidates
+	}
+
+	picked := make([]panelCandidate, 0, limit)
+	chosen := make([]bool, len(candidates))
+	seenSection := map[string]bool{}
+
+	for i, c := range candidates {
+		if len(picked) >= limit {
+			break
+		}
+		if c.section == "" || seenSection[c.section] {
+			continue
+		}
+		seenSection[c.section] = true
+		chosen[i] = true
+		picked = append(picked, c)
+	}
+	for i, c := range candidates {
+		if len(picked) >= limit {
+			break
+		}
+		if chosen[i] {
+			continue
+		}
+		picked = append(picked, c)
+	}
+
+	// 保持原始顺序，输出更稳定、也便于比对。
+	sort.SliceStable(picked, func(i, j int) bool { return picked[i].order < picked[j].order })
+	return picked
+}
+
+// 面板标题里的关键词分组：优先取真实指标，避免每个分区只取到"型号/版本号"这类空的元信息面板。
+var (
+	keyMetricKeywords = []string{"状态", "功率", "电流", "电压", "温度", "在线", "运行", "soc", "soh", "告警", "故障", "心跳", "电量"}
+	metaKeywords      = []string{"型号", "版本", "个数", "数量", "传感器", "panel title"}
+)
+
+// qualityRank 返回面板的信息价值等级（0 最高）。
+func qualityRank(path string) int {
+	lower := strings.ToLower(path)
+	for _, kw := range metaKeywords {
+		if strings.Contains(lower, kw) {
+			return 2
+		}
+	}
+	for _, kw := range keyMetricKeywords {
+		if strings.Contains(lower, kw) {
+			return 0
+		}
+	}
+	return 1
+}
+
+// sectionOf 取 row 路径的第一段作为设备分区名。
+func sectionOf(parent string) string {
+	parts := splitTitle(parent)
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.ToLower(parts[0])
+}
+
+func relevance(path, question string) int {
+	path = strings.ToLower(path)
+	question = strings.ToLower(question)
+	if path == "" || question == "" {
+		return 1
+	}
+	for _, part := range splitTitle(path) {
+		if len([]rune(part)) >= 2 && strings.Contains(question, part) {
+			return 0
+		}
+	}
+	return 1
+}
+
+func splitTitle(path string) []string {
+	return strings.FieldsFunc(path, func(r rune) bool {
+		return r == ' ' || r == '/' || r == '|' || r == '>' || r == '-' || r == '·'
+	})
+}
+
+func joinPath(parent, title string) string {
+	if parent == "" {
+		return title
+	}
+	if title == "" {
+		return parent
+	}
+	return parent + " " + title
 }
 
 func (c *Client) runQueries(ctx context.Context, link *PanelLink, queries []queryRequest, titles map[string]string, order []string) ([]panelSample, error) {
@@ -455,33 +595,60 @@ func buildEvidence(dashTitle string, link *PanelLink, queries []queryRequest, sa
 		SourceURL: link.Source(),
 	}
 
-	// 面板名去重后作为事实前缀，表格按面板聚合，便于模型引用。
-	panelSet := make(map[string]struct{})
-	for _, s := range samples {
-		fact := fmt.Sprintf("面板「%s」：%s = %s", s.Panel, s.Series, s.Value)
-		if s.At != "" {
-			fact += "（" + s.At + "）"
+	// 按面板分组，保证每个设备分区都能进入证据，而不是被某个面板的多个字段占满配额。
+	type panelGroup struct {
+		title   string
+		samples []panelSample
+	}
+	groups := make([]panelGroup, 0, 16)
+	index := make(map[string]int, 16)
+	for _, sample := range samples {
+		if idx, ok := index[sample.Panel]; ok {
+			groups[idx].samples = append(groups[idx].samples, sample)
+			continue
 		}
-		if len(evidence.Facts) < 20 {
-			evidence.Facts = append(evidence.Facts, fact)
+		index[sample.Panel] = len(groups)
+		groups = append(groups, panelGroup{title: sample.Panel, samples: []panelSample{sample}})
+	}
+
+	const maxFacts = 24
+	const maxFieldsPerPanel = 3
+	for _, group := range groups {
+		if len(evidence.Facts) >= maxFacts {
+			break
 		}
-		if _, ok := panelSet[s.Panel]; !ok {
-			panelSet[s.Panel] = struct{}{}
-			evidence.Series = append(evidence.Series, vision.Series{
-				Name:   s.Panel,
-				Points: []string{s.Series + "=" + s.Value},
-			})
+		fields := make([]string, 0, maxFieldsPerPanel)
+		points := make([]string, 0, maxFieldsPerPanel)
+		at := ""
+		for _, sample := range group.samples {
+			if at == "" {
+				at = sample.At
+			}
+			if len(fields) < maxFieldsPerPanel {
+				fields = append(fields, sample.Series+"="+sample.Value)
+				points = append(points, sample.Series+"="+sample.Value)
+			}
+			if len(evidence.Table) < 60 {
+				row := map[string]string{"面板": group.title, "字段": sample.Series, "最后值": sample.Value}
+				if sample.At != "" {
+					row["时间"] = sample.At
+				}
+				if sample.Range != "" {
+					row["范围"] = sample.Range
+				}
+				evidence.Table = append(evidence.Table, row)
+			}
 		}
-		row := map[string]string{"面板": s.Panel, "字段": s.Series, "最后值": s.Value}
-		if s.At != "" {
-			row["时间"] = s.At
+		fact := fmt.Sprintf("面板「%s」：%s", group.title, strings.Join(fields, "；"))
+		if at != "" {
+			fact += "（" + at + "）"
 		}
-		if s.Range != "" {
-			row["范围"] = s.Range
-		}
-		if len(evidence.Table) < 50 {
-			evidence.Table = append(evidence.Table, row)
-		}
+		evidence.Facts = append(evidence.Facts, fact)
+		evidence.Series = append(evidence.Series, vision.Series{Name: group.title, Points: points})
+	}
+
+	if len(groups) > 0 && len(evidence.Facts) >= maxFacts {
+		evidence.Notes += fmt.Sprintf("；面板较多，已按分区抽样 %d 个", len(evidence.Facts))
 	}
 
 	// 把第一条查询语句放进 promql 字段，方便人工一键复核。
@@ -492,9 +659,6 @@ func buildEvidence(dashTitle string, link *PanelLink, queries []queryRequest, sa
 			statement = q.Expr
 		}
 		evidence.PromQL = truncate(statement, 400)
-	}
-	if len(queries) > 1 {
-		evidence.Notes += fmt.Sprintf("；共 %d 条查询", len(queries))
 	}
 	return evidence
 }

@@ -19,10 +19,14 @@ type fakeReranker struct {
 	err        error
 	results    []rerank.RerankResult
 	gotTopN    int
+	onRerank   func(docCount int)
 }
 
 func (f *fakeReranker) Rerank(_ context.Context, _ string, docs []string, topN int) ([]rerank.RerankResult, error) {
 	f.gotTopN = topN
+	if f.onRerank != nil {
+		f.onRerank(len(docs))
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -149,7 +153,7 @@ func sampleObservation() Observation {
 }
 
 func TestBuildMessagesIncludesObservationBlock(t *testing.T) {
-	messages := buildMessages(nil, "为什么延迟升高", nil, []Observation{sampleObservation()})
+	messages := buildMessages(nil, "为什么延迟升高", nil, []Observation{sampleObservation()}, nil)
 	if len(messages) == 0 || messages[0].Role != "system" {
 		t.Fatalf("expected a system message, got %#v", messages)
 	}
@@ -162,7 +166,7 @@ func TestBuildMessagesIncludesObservationBlock(t *testing.T) {
 }
 
 func TestBuildMessagesOmitsObservedBlockWithoutEvidence(t *testing.T) {
-	messages := buildMessages(nil, "普通问题", nil, nil)
+	messages := buildMessages(nil, "普通问题", nil, nil, nil)
 	if strings.Contains(messages[0].Content, "观测证据") {
 		t.Fatal("system prompt should not mention observation evidence when none was supplied")
 	}
@@ -170,7 +174,7 @@ func TestBuildMessagesOmitsObservedBlockWithoutEvidence(t *testing.T) {
 
 func TestBuildMessagesMarksUnparsedScreenshot(t *testing.T) {
 	obs := Observation{Label: "截图1", Kind: "image", Status: "failed", Error: "vision: request failed"}
-	messages := buildMessages(nil, "分析一下", nil, []Observation{obs})
+	messages := buildMessages(nil, "分析一下", nil, []Observation{obs}, nil)
 	if !strings.Contains(messages[0].Content, "截图未能解析") {
 		t.Fatalf("expected a degradation hint, got:\n%s", messages[0].Content)
 	}
@@ -253,5 +257,35 @@ func TestStreamEmitsObservationCitations(t *testing.T) {
 	}
 	if !hasObservation {
 		t.Fatalf("expected an observation citation, got %#v", cited)
+	}
+}
+
+func TestRerankCapsCandidateCount(t *testing.T) {
+	reranker := &fakeReranker{configured: true}
+	service := NewService(&fakeRetriever{results: newResults(60)}, reranker, &fakeLLM{}, Config{RerankTopN: 5}, zerolog.Nop())
+
+	var gotDocs int
+	reranker.onRerank = func(n int) { gotDocs = n }
+
+	if _, err := service.Stream(context.Background(), Query{KnowledgeBaseID: uuid.New(), Question: "q"}, func(string, any) error { return nil }); err != nil {
+		t.Fatalf("Stream returned error: %v", err)
+	}
+	if gotDocs != maxRerankCandidates {
+		t.Fatalf("expected rerank to receive %d candidates, got %d", maxRerankCandidates, gotDocs)
+	}
+}
+
+func TestBuildMessagesIncludesHistoricalEvidence(t *testing.T) {
+	messages := buildMessages(nil, "具体是哪个子系统故障？", nil, nil, []Observation{sampleObservation()})
+	system := messages[0].Content
+	if !strings.Contains(system, "同一会话早前消息附带的观测证据") {
+		t.Fatalf("historical evidence block missing:\n%s", system)
+	}
+	if !strings.Contains(system, "http_server_p99_latency_ms") {
+		t.Fatalf("historical facts missing:\n%s", system)
+	}
+	if strings.Contains(system, "本轮") {
+		// 只有历史证据时不应出现"本轮"分组。
+		t.Fatalf("unexpected current-turn block:\n%s", system)
 	}
 }

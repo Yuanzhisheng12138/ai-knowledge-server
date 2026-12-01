@@ -187,7 +187,7 @@ Makefile
 | `GRAFANA_ALLOWED_HOSTS` | 允许调用 Grafana API 的主机白名单；空则回落 `VISION_ALLOWED_HOSTS` | 空 |
 | `GRAFANA_TOKEN` | Grafana 只读 token（开放匿名访问时留空） | 空 |
 | `GRAFANA_TIMEOUT_SECONDS` | Grafana API 超时 | `30` |
-| `GRAFANA_MAX_PANELS` | 单次最多读取的面板数 | `12` |
+| `GRAFANA_MAX_PANELS` | 单次最多读取的面板数 | `20` |
 | `CHUNK_SIZE_TOKENS` | 单块 token 预算（结构化切分，跨段落累积到接近该值） | `512` |
 | `CHUNK_OVERLAP_TOKENS` | 同一标题段落内部切分时的重叠 token 预算 | `64` |
 | `CHUNK_MAX_RUNES` | 高级覆盖：>0 时按 rune 切分，忽略 token 预算 | `0` |

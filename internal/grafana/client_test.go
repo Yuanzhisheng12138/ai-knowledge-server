@@ -173,3 +173,68 @@ func TestEvidenceReturnsErrorWhenNoData(t *testing.T) {
 		t.Fatal("expected an error for a dashboard without queryable panels")
 	}
 }
+
+func TestBuildQueriesPrioritizesPanelsMatchingQuestion(t *testing.T) {
+	dash := &dashboardResponse{}
+	dash.Dashboard.Title = "EMS"
+	dash.Dashboard.Panels = []panel{
+		{ID: 1, Type: "stat", Title: "额定功率", Targets: []target{{RefID: "A", Query: "q1", Datasource: json.RawMessage(`{"uid":"d"}`)}}},
+		{ID: 2, Type: "row", Title: "PCS"},
+	}
+
+	client := newClient(t, "example.com")
+	client.maxPanels = 1
+	link := &PanelLink{DashboardUID: "abc", Vars: map[string]string{}}
+
+	queries, _, _ := client.buildQueries(dash, link, "PCS 的功率是多少")
+	if len(queries) != 1 {
+		t.Fatalf("expected 1 query with maxPanels=1, got %d", len(queries))
+	}
+	if !strings.Contains(queries[0].Query, "q1") {
+		t.Fatalf("unexpected query: %s", queries[0].Query)
+	}
+}
+
+func TestRelevanceMatchesPanelPath(t *testing.T) {
+	if got := relevance("PCS 功率", "帮我看看 PCS 数据"); got != 0 {
+		t.Fatalf("expected a match, got rank %d", got)
+	}
+	if got := relevance("BMS 各簇电流", "水冷温度正常吗"); got != 1 {
+		t.Fatalf("expected no match, got rank %d", got)
+	}
+}
+
+func TestPickPanelsCoversEverySection(t *testing.T) {
+	candidates := []panelCandidate{
+		{path: "额定功率", section: "", order: 0},
+		{path: "EMS100 状态", section: "", order: 1},
+		{path: "PCS 功率", section: "pcs", order: 2},
+		{path: "PCS 温度", section: "pcs", order: 3},
+		{path: "BMS状态", section: "bms", order: 4},
+		{path: "水冷状态", section: "水冷", order: 5},
+	}
+	picked := pickPanels(candidates, 4)
+
+	sections := map[string]bool{}
+	for _, p := range picked {
+		if p.section != "" {
+			sections[p.section] = true
+		}
+	}
+	for _, want := range []string{"pcs", "bms", "水冷"} {
+		if !sections[want] {
+			t.Fatalf("section %q should be covered, got %#v", want, picked)
+		}
+	}
+	if len(picked) != 4 {
+		t.Fatalf("expected 4 panels, got %d", len(picked))
+	}
+	// 输出应保持原始顺序。
+	prev := -1
+	for _, p := range picked {
+		if p.order < prev {
+			t.Fatalf("picked panels are not in original order: %#v", picked)
+		}
+		prev = p.order
+	}
+}

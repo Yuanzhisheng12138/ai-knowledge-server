@@ -147,6 +147,9 @@ func (s *Server) postMessage(c *gin.Context) {
 		return
 	}
 
+	// 早前消息附带的证据要一并带给模型，否则追问时它会误判"从未拿到过监控数据"。
+	historical := s.historicalObservations(ctx, history)
+
 	userMsg, err := s.Chat.AddMessage(ctx, conv.ID, model.RoleUser, content)
 	if err != nil {
 		s.internalError(c, err)
@@ -187,10 +190,11 @@ func (s *Server) postMessage(c *gin.Context) {
 	}
 
 	answer, streamErr := s.RAG.Stream(ctx, rag.Query{
-		KnowledgeBaseID: conv.KnowledgeBaseID,
-		Question:        content,
-		History:         toLLMMessages(history),
-		Observations:    toObservations(records),
+		KnowledgeBaseID:        conv.KnowledgeBaseID,
+		Question:               content,
+		History:                toLLMMessages(history),
+		Observations:           toObservations(records),
+		HistoricalObservations: historical,
 	}, emit)
 
 	// 客户端断开或上游失败时仍尽量保存已生成的部分内容。
@@ -248,6 +252,51 @@ func parseAttachments(payloads []attachmentPayload) ([]observation.Input, error)
 		out = append(out, input)
 	}
 	return out, nil
+}
+
+// historicalObservations 取最近几条消息里附带过的证据，供多轮追问使用。
+//
+// 只保留最近 3 条带附件的历史消息，避免 prompt 无限增长。
+func (s *Server) historicalObservations(ctx context.Context, history []model.Message) []rag.Observation {
+	if s.Observations == nil || len(history) == 0 {
+		return nil
+	}
+
+	ids := make([]uuid.UUID, 0, len(history))
+	for i := len(history) - 1; i >= 0 && len(ids) < 6; i-- {
+		if history[i].Role != model.RoleUser {
+			continue
+		}
+		ids = append(ids, history[i].ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	loaded, err := s.Observations.Load(ctx, ids)
+	if err != nil {
+		s.Log.Warn().Err(err).Msg("load historical observations failed")
+		return nil
+	}
+
+	out := make([]rag.Observation, 0, 4)
+	withAttachments := 0
+	// ids 是倒序（最新在前），这里按时间正序回填，prompt 可读性更好。
+	for i := len(ids) - 1; i >= 0; i-- {
+		if withAttachments >= 3 {
+			break
+		}
+		records := loaded[ids[i]]
+		if len(records) == 0 {
+			continue
+		}
+		withAttachments++
+		out = append(out, toObservations(records)...)
+	}
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
 }
 
 func toObservations(records []observation.Record) []rag.Observation {

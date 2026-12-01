@@ -18,6 +18,10 @@ import (
 const (
 	maxContextCitations = 5
 	maxContextRunes     = 6000
+	// maxRerankCandidates 限制送入重排的候选数。
+	// 融合结果本身已按 RRF 分数排序，截断尾部对效果影响很小，
+	// 但能把 CPU 上重排的耗时从数十秒降到秒级（避免拖慢首字）。
+	maxRerankCandidates = 20
 )
 
 // Citation 是回答引用的来源。
@@ -55,6 +59,9 @@ type Query struct {
 	History         []llm.Message
 	// Observations 是本次提问附带的观测证据；为空时行为与纯文本问答一致。
 	Observations []Observation
+	// HistoricalObservations 是同一会话早前消息附带的证据。
+	// 只进入提示词作为背景，不产生新的引用条目（引用属于产出它的那条回答）。
+	HistoricalObservations []Observation
 }
 
 // Answer 是问答结果。
@@ -146,7 +153,7 @@ func (s *Service) Stream(ctx context.Context, q Query, emit Emitter) (*Answer, e
 	}
 
 	var answer strings.Builder
-	err = s.llm.ChatStream(ctx, buildMessages(q.History, q.Question, results, q.Observations), func(delta string) error {
+	err = s.llm.ChatStream(ctx, buildMessages(q.History, q.Question, results, q.Observations, q.HistoricalObservations), func(delta string) error {
 		answer.WriteString(delta)
 		return emit("delta", deltaEvent{Content: delta})
 	})
@@ -168,6 +175,10 @@ func (s *Service) rerank(ctx context.Context, question string, results []retriev
 			return nil, fmt.Errorf("rag: RERANK_REQUIRED=true but RERANK_BASE_URL is not configured")
 		}
 		return results, nil
+	}
+
+	if len(results) > maxRerankCandidates {
+		results = results[:maxRerankCandidates]
 	}
 
 	texts := make([]string, 0, len(results))
@@ -205,7 +216,7 @@ func (s *Service) rerank(ctx context.Context, question string, results []retriev
 	return out, nil
 }
 
-func buildMessages(history []llm.Message, question string, results []retrieval.Result, observations []Observation) []llm.Message {
+func buildMessages(history []llm.Message, question string, results []retrieval.Result, observations, historical []Observation) []llm.Message {
 	system := "你是一个知识库问答助手。请优先依据提供的参考资料回答；资料不足时要明确说明，不要编造。"
 
 	if len(results) == 0 {
@@ -231,6 +242,9 @@ func buildMessages(history []llm.Message, question string, results []retrieval.R
 	}
 
 	if block := buildObservationBlock(observations); block != "" {
+		system += block
+	}
+	if block := buildHistoricalObservationBlock(historical); block != "" {
 		system += block
 	}
 
@@ -296,7 +310,7 @@ func buildObservationBlock(observations []Observation) string {
 		if len(e.Series) > 0 {
 			b.WriteString("\n  序列：")
 			for i, series := range e.Series {
-				if i >= 5 {
+				if i >= 12 {
 					break
 				}
 				if i > 0 {
@@ -308,7 +322,7 @@ func buildObservationBlock(observations []Observation) string {
 		if len(e.Table) > 0 {
 			b.WriteString("\n  表格：")
 			for i, row := range e.Table {
-				if i >= 10 {
+				if i >= 12 {
 					b.WriteString("；…")
 					break
 				}
@@ -332,6 +346,48 @@ func buildObservationBlock(observations []Observation) string {
 
 	b.WriteString("\n\n引用规则：使用观测证据时请用它的标签（如「截图1」）说明依据；")
 	b.WriteString("如果观测证据与知识库资料冲突，要指出冲突并说明你采信哪一个。")
+	return b.String()
+}
+
+// buildHistoricalObservationBlock 渲染同一会话早前消息附带的证据。
+//
+// 没有它的话，多轮追问时模型只看得到历史文本，会以为"从来没有拿到过面板数据"，
+// 从而回答"我无法访问 Grafana"，与事实不符。
+func buildHistoricalObservationBlock(observations []Observation) string {
+	if len(observations) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("\n\n同一会话早前消息附带的观测证据（仍然有效，可直接引用其标签；")
+	b.WriteString("不要声称无法访问监控数据）：")
+	for _, obs := range observations {
+		label := obs.Label
+		if label == "" {
+			label = "证据"
+		}
+		if obs.Evidence == nil {
+			if obs.SourceURL != "" {
+				fmt.Fprintf(&b, "\n[%s] 面板链接：%s（未解析成数据）", label, obs.SourceURL)
+			}
+			continue
+		}
+		e := obs.Evidence
+		fmt.Fprintf(&b, "\n[%s] %s", label, firstNonEmpty(e.Title, e.Metric, "监控截图"))
+		if strings.TrimSpace(e.Metric) != "" {
+			fmt.Fprintf(&b, "；指标：%s", e.Metric)
+		}
+		if len(e.Facts) > 0 {
+			facts := e.Facts
+			if len(facts) > 12 {
+				facts = facts[:12]
+			}
+			b.WriteString("；" + strings.Join(facts, "；"))
+		}
+		if strings.TrimSpace(e.Notes) != "" {
+			fmt.Fprintf(&b, "；备注：%s", truncateRunes(e.Notes, 160))
+		}
+	}
 	return b.String()
 }
 

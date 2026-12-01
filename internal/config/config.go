@@ -273,7 +273,7 @@ func Default() *Config {
 			FusionK:     60,
 			RerankTopN:  5,
 		},
-		Grafana: GrafanaConfig{TimeoutSeconds: 30, MaxPanels: 12},
+		Grafana: GrafanaConfig{TimeoutSeconds: 30, MaxPanels: 20},
 		Chunk:   ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
 		JWT:     JWTConfig{TTLHours: 72},
 		Task:    TaskConfig{PollIntervalSeconds: 2},
@@ -437,7 +437,7 @@ func (c *Config) GrafanaResolved() GrafanaConfig {
 		out.TimeoutSeconds = 30
 	}
 	if out.MaxPanels <= 0 {
-		out.MaxPanels = 12
+		out.MaxPanels = 20
 	}
 	return out
 }
