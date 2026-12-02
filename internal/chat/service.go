@@ -13,6 +13,7 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/vision"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ErrNotFound 表示会话不存在或不属于当前用户。
@@ -129,6 +130,32 @@ func (s *Service) GetSession(ctx context.Context, userID, convID uuid.UUID) (*mo
 		return nil, err
 	}
 	return &conv, nil
+}
+
+// DeleteSession 只删除当前用户自己的会话，关联消息、引用和附件记录由外键级联删除。
+func (s *Service) DeleteSession(ctx context.Context, userID, convID uuid.UUID) error {
+	var keys []string
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var conv model.Conversation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&conv, "id = ? AND user_id = ?", convID, userID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if err := tx.Raw(`SELECT a.storage_key FROM message_attachments a
+            JOIN messages m ON m.id=a.message_id WHERE m.conversation_id=? AND a.storage_key<>''`, convID).Scan(&keys).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&conv).Error
+	})
+	if err != nil {
+		return err
+	}
+	if s.obs != nil {
+		s.obs.DeleteStoredImages(ctx, keys)
+	}
+	return nil
 }
 
 // Messages 返回会话消息及引用。

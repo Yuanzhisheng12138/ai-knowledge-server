@@ -404,3 +404,12 @@ func extensionFor(mimeType string) string {
 		return ".png"
 	}
 }
+
+// DeleteStoredImages 在会话删除提交后清理原图；存储故障不撤销已完成的会话删除。
+func (s *Service) DeleteStoredImages(ctx context.Context, keys []string) {
+	for _, key := range keys {
+		if err := s.store.Delete(ctx, key); err != nil {
+			s.log.Warn().Err(err).Str("storage_key", key).Msg("delete session image failed")
+		}
+	}
+}

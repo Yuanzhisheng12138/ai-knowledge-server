@@ -389,3 +389,15 @@ func toChatCitations(items []rag.Citation) []chat.Citation {
 	}
 	return out
 }
+
+func (s *Server) deleteChatSession(c *gin.Context) {
+	id, ok := parseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if err := s.Chat.DeleteSession(c.Request.Context(), currentUserID(c), id); err != nil {
+		s.serviceError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}

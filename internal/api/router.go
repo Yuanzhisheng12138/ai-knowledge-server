@@ -81,6 +81,7 @@ func NewRouter(deps Deps) *gin.Engine {
 
 		authed.POST("/chat/sessions", s.createChatSession)
 		authed.GET("/chat/sessions", s.listChatSessions)
+		authed.DELETE("/chat/sessions/:id", s.deleteChatSession)
 		authed.GET("/chat/sessions/:id/messages", s.listMessages)
 		authed.POST("/chat/sessions/:id/messages", s.postMessage)
 		authed.GET("/attachments/:id/content", s.attachmentContent)
