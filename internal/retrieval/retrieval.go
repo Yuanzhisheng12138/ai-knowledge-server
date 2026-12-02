@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -87,6 +88,43 @@ func (s *Service) Search(ctx context.Context, kbID uuid.UUID, query string, limi
 		return []Result{}, nil
 	}
 
+	// Event dictionaries require exact identity, not similarity to a different model.
+	identifiers := EventIdentifiers(query)
+	for _, identifier := range identifiers {
+		var exact []Result
+		args := []any{kbID, "ready", "%" + escapeLike(identifier) + ";%"}
+		ranking := []string{"0"}
+		// 型号确定后，优先取实际观测到的中文事件，而非总把 Fault 块排在 Alarm 前面。
+		for _, term := range QueryTerms(query) {
+			han := false
+			for _, r := range term {
+				if unicode.Is(unicode.Han, r) {
+					han = true
+					break
+				}
+			}
+			if !han || len([]rune(term)) < 2 {
+				continue
+			}
+			ranking = append(ranking, `CASE WHEN c.content ILIKE ? ESCAPE '\' THEN 1 ELSE 0 END`)
+			args = append(args, "%"+escapeLike(term)+"%")
+		}
+		err := s.db.WithContext(ctx).Raw(`SELECT c.id AS chunk_id,c.document_id,
+            d.filename AS document_name,NULLIF(c.page,0) AS page,c.content,1.0 AS score
+            FROM document_chunks c JOIN documents d ON d.id=c.document_id
+            WHERE c.knowledge_base_id=? AND d.status=? AND c.content ILIKE ? ESCAPE '\'
+            ORDER BY (`+strings.Join(ranking, " + ")+`) DESC,
+            c.chunk_index LIMIT 30`, args...).Scan(&exact).Error
+		if err != nil {
+			return nil, fmt.Errorf("retrieval: exact event lookup: %w", err)
+		}
+		if len(exact) > 0 {
+			if limit > 0 && len(exact) > limit {
+				exact = exact[:limit]
+			}
+			return exact, nil
+		}
+	}
 	vectorRecall := func() ([]Result, error) {
 		return s.VectorSearch(ctx, kbID, query, s.cfg.VectorTopK)
 	}
@@ -337,4 +375,22 @@ func BuildORTSQuery(terms []string) string {
 		quoted = append(quoted, "'"+strings.ReplaceAll(term, "'", "''")+"'")
 	}
 	return strings.Join(quoted, " | ")
+}
+
+var eventCodePattern = regexp.MustCompile(`(?i)device_type_code\s*[=:]\s*["']?([0-9]+)`)
+var modelNamePattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+`)
+
+// EventIdentifiers avoids treating unrelated numeric measurements as device codes.
+func EventIdentifiers(query string) []string {
+	out := []string{}
+	for _, match := range eventCodePattern.FindAllStringSubmatch(query, -1) {
+		out = append(out, "device_type_code="+match[1])
+	}
+	for _, name := range modelNamePattern.FindAllString(query, -1) {
+		if name == "device_type_code" || name == "device_type_name" || name == "device_type" {
+			continue
+		}
+		out = append(out, "device_type="+name, "device_type_name="+name)
+	}
+	return out
 }

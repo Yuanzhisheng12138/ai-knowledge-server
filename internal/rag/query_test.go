@@ -339,3 +339,27 @@ func TestBuildMessagesExplainsFailedLink(t *testing.T) {
 		t.Fatalf("failure reason must be carried into the prompt:\n%s", system)
 	}
 }
+
+func TestAugmentQueryPrioritizesDeviceIdentity(t *testing.T) {
+	obs := Observation{Evidence: &vision.Evidence{
+		Metric: "power", Series: []vision.Series{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}, {Name: "f"}},
+		Table: []map[string]string{{"字段": "device_type_code", "最后值": "118"}, {"字段": "型号", "最后值": "Copia-TAL-60kW"}},
+	}}
+	got := augmentQuery("故障", []Observation{obs})
+	for _, want := range []string{"device_type_code=118", "Copia-TAL-60kW"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("identity missing: %s", got)
+		}
+	}
+}
+
+func TestAugmentGrafanaModelValueAndActiveAlarm(t *testing.T) {
+	obs := Observation{Evidence: &vision.Evidence{Table: []map[string]string{
+		{"面板": "PCS 型号", "字段": "_value", "最后值": "Copia-TAL-60kW"},
+		{"面板": "PCS 状态", "字段": "电池电压低(软件) - 0#", "最后值": "1", "最大": "1"},
+	}}}
+	got := augmentQuery("开机失败", []Observation{obs})
+	if !strings.Contains(got, "Copia-TAL-60kW") || !strings.Contains(got, "电池电压低") {
+		t.Fatal(got)
+	}
+}
