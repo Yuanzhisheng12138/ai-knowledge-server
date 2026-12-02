@@ -356,9 +356,10 @@ type dsQueryBody struct {
 type frame struct {
 	Schema struct {
 		Fields []struct {
-			Name string `json:"name"`
-			Type string `json:"type"`
-			Unit string `json:"unit,omitempty"`
+			Name   string            `json:"name"`
+			Type   string            `json:"type"`
+			Unit   string            `json:"unit,omitempty"`
+			Labels map[string]string `json:"labels,omitempty"`
 		} `json:"fields"`
 	} `json:"schema"`
 	Data struct {
@@ -387,6 +388,7 @@ type queryPlan struct {
 
 // fieldSummary 是单个字段的统计摘要。
 type fieldSummary struct {
+	EventType string
 	Field     string
 	Unit      string
 	Kind      string
@@ -442,7 +444,7 @@ func (c *Client) Evidence(ctx context.Context, rawURL, question string) (*vision
 		case outcome.err != "":
 			failedPanels = append(failedPanels, fmt.Sprintf("%s：%s", outcome.plan.panel, outcome.err))
 		case len(outcome.frames) == 0:
-			emptyPanels = append(emptyPanels, outcome.plan.panel)
+			emptyPanels = append(emptyPanels, outcome.plan.panel+"（"+eventTypePattern.FindString(outcome.plan.source)+"）")
 		default:
 			success++
 		}
@@ -563,6 +565,9 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 	walk(dash.Dashboard.Panels, "")
 
 	sort.SliceStable(candidates, func(i, j int) bool {
+		if pcsDiagnosticPanel(candidates[i].path) != pcsDiagnosticPanel(candidates[j].path) {
+			return pcsDiagnosticPanel(candidates[i].path)
+		}
 		if candidates[i].rank != candidates[j].rank {
 			return candidates[i].rank < candidates[j].rank
 		}
@@ -572,6 +577,10 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 		return candidates[i].order < candidates[j].order
 	})
 	candidates = pickPanels(candidates, c.maxPanels)
+	// PCS 身份和状态含故障/告警查询，必须在普通面板耗尽查询配额之前执行。
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return pcsDiagnosticPanel(candidates[i].path) && !pcsDiagnosticPanel(candidates[j].path)
+	})
 
 	from, to := timeRange(link)
 	intervalMs := int((to - from) / int64(c.maxDataPoints))
@@ -634,7 +643,7 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 
 			plans = append(plans, queryPlan{
 				request: request,
-				panel:   firstNonEmpty(item.panel.Title, item.path, fmt.Sprintf("面板%d", item.panel.ID)),
+				panel:   firstNonEmpty(item.path, item.panel.Title, fmt.Sprintf("面板%d", item.panel.ID)),
 				section: item.section,
 				source:  interpolated,
 				dsType:  dsType,
@@ -642,8 +651,32 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 			})
 		}
 	}
+	// 从看板真实的 PCS 型号查询派生同设备的原始故障/告警字查询，避免只依赖事件面板。
+	if c.maxQueries >= 3 {
+		for _, plan := range plans {
+			if !pcsModelFieldPattern.MatchString(plan.source) || plan.dsType != "influxdb" {
+				continue
+			}
+			raw := plan
+			raw.panel = "PCS 原始故障/告警字"
+			raw.request.RefID = "PCS_RAW_WORDS"
+			raw.source = pcsModelFieldPattern.ReplaceAllString(plan.source, `r._field =~ /^pcs_(\{i\}_)?(fault_bit_[0-9]+|alarm_bit_[0-9]+)$/`)
+			raw.source = pcsKeepValuePattern.ReplaceAllString(raw.source, "")
+			raw.source = strings.ReplaceAll(raw.source, "last()", "aggregateWindow(every: "+fluxDuration(time.Duration(plan.request.IntervalMs)*time.Millisecond)+", fn: last, createEmpty: false)")
+			raw.request.Query = raw.source
+			if len(plans) < c.maxQueries {
+				plans = append(plans, raw)
+			} else if !pcsDiagnosticPanel(plans[len(plans)-1].panel) {
+				plans[len(plans)-1] = raw
+			}
+			break
+		}
+	}
 	return plans
 }
+
+var pcsModelFieldPattern = regexp.MustCompile(`r\._field\s*==\s*"pcs_(?:\{i\}_)?type_model"`)
+var pcsKeepValuePattern = regexp.MustCompile(`\|>\s*keep\(columns:\s*\["_value"\]\)`)
 
 func datasourceType(raw json.RawMessage) string {
 	if len(raw) == 0 {
@@ -891,6 +924,9 @@ func buildEvidence(
 				seen[field.Field]++
 			}
 			for _, summary := range summaries {
+				if match := eventTypePattern.FindStringSubmatch(outcome.plan.source); len(match) > 1 {
+					summary.EventType = match[1]
+				}
 				totalPoints += summary.Points
 				// 同一面板里多条序列常共用字段名（如 IGBT温度 0#/1#），加序号区分。
 				seen[summary.Field]++
@@ -911,17 +947,21 @@ func buildEvidence(
 		parts := make([]string, 0, maxFieldsPerPanel)
 		points := make([]string, 0, maxFieldsPerPanel)
 		for _, field := range group.fields {
-			if len(parts) >= maxFieldsPerPanel {
-				break
+			// 表格保留全部已查询字段；事实摘要限制不应丢掉后面的 PCS 故障。
+
+			if len(parts) < maxFieldsPerPanel || pcsDiagnosticPanel(group.title) || field.EventType != "" || isDiagnosticField(field.Field) {
+				parts = append(parts, renderFieldFact(field))
+				points = append(points, renderFieldPoint(field))
 			}
-			parts = append(parts, renderFieldFact(field))
-			points = append(points, renderFieldPoint(field))
 			row := map[string]string{
 				"面板":  group.title,
 				"字段":  field.Field,
 				"单位":  field.Unit,
 				"最后值": field.Last,
 				"样本数": strconv.Itoa(field.Points),
+			}
+			if field.EventType != "" {
+				row["事件类型"] = field.EventType
 			}
 			if field.Kind == "numeric" {
 				row["最小"] = field.Min
@@ -938,7 +978,7 @@ func buildEvidence(
 			if field.LastAt != "" {
 				row["最后时间"] = field.LastAt
 			}
-			if len(evidence.Table) < 60 {
+			if len(evidence.Table) < 240 {
 				evidence.Table = append(evidence.Table, row)
 			}
 		}
@@ -1032,8 +1072,12 @@ func summarizeFrame(f frame, panelUnit string) []fieldSummary {
 			continue
 		}
 
+		fieldName := fields[column].Name
+		if index := fields[column].Labels["deviceIndex"]; index != "" {
+			fieldName += " - " + index + "#"
+		}
 		summary := fieldSummary{
-			Field:  fields[column].Name,
+			Field:  fieldName,
 			Unit:   unitLabel(firstNonEmpty(fields[column].Unit, panelUnit)),
 			Kind:   "numeric",
 			Points: len(raw),
@@ -1287,6 +1331,9 @@ var (
 // qualityRank 返回面板的信息价值等级（0 最高）。
 func qualityRank(path string) int {
 	lower := strings.ToLower(path)
+	if pcsDiagnosticPanel(path) {
+		return -1
+	}
 	for _, kw := range metaKeywords {
 		if strings.Contains(lower, kw) {
 			return 2
@@ -1445,3 +1492,23 @@ func truncate(s string, limit int) string {
 	}
 	return string(runes[:limit]) + "…"
 }
+
+func pcsDiagnosticPanel(path string) bool {
+	lower := strings.ToLower(path)
+	if !strings.Contains(lower, "pcs") {
+		return false
+	}
+	return strings.Contains(lower, "型号") || strings.Contains(lower, "状态") || isDiagnosticField(lower)
+}
+
+func isDiagnosticField(name string) bool {
+	lower := strings.ToLower(name)
+	for _, word := range []string{"fault", "alarm", "故障", "告警", "device_type", "type_model"} {
+		if strings.Contains(lower, word) {
+			return true
+		}
+	}
+	return false
+}
+
+var eventTypePattern = regexp.MustCompile(`eventType\s*==\s*"(fault|alarm|state)"`)

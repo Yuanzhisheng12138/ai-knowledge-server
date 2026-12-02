@@ -570,3 +570,51 @@ func TestEvidenceNotesListCoveredPanels(t *testing.T) {
 		t.Fatalf("covered panels must be listed: %s", evidence.Notes)
 	}
 }
+
+func TestEvidenceKeepsPCSFaultBeyondFirstFourFields(t *testing.T) {
+	var f frame
+	if err := json.Unmarshal([]byte(`{"schema":{"fields":[{"name":"Time","type":"time"},{"name":"online0"},{"name":"online1"},{"name":"onoff0"},{"name":"onoff1"},{"name":"BUS不平衡 - 0#"},{"name":"电池电压低(软件) - 1#"}]},"data":{"values":[[1796034000000],[1],[1],[0],[0],[1],[1]]}}`), &f); err != nil {
+		t.Fatal(err)
+	}
+	plan := queryPlan{panel: "PCS 状态"}
+	evidence := buildEvidence("EMS", &PanelLink{DashboardUID: "test"}, []queryPlan{plan}, []queryOutcome{{plan: plan, frames: []frame{f}}}, nil, nil)
+	if len(evidence.Table) != 6 {
+		t.Fatalf("lost PCS fields: %+v", evidence.Table)
+	}
+	if !strings.Contains(strings.Join(evidence.Facts, " "), "电池电压低") {
+		t.Fatalf("lost alarm fact: %+v", evidence.Facts)
+	}
+}
+
+func TestPCSIdentityAndFaultQueriesHaveBudgetPriority(t *testing.T) {
+	var dash dashboardResponse
+	if err := json.Unmarshal([]byte(`{"dashboard":{"panels":[{"id":1,"title":"CPU","targets":[{"query":"cpu","datasource":{"type":"influxdb","uid":"ds"}}]},{"id":2,"title":"PCS","panels":[{"id":3,"title":"型号","targets":[{"query":"model","datasource":{"type":"influxdb","uid":"ds"}}]},{"id":4,"title":"状态","targets":[{"query":"fault","datasource":{"type":"influxdb","uid":"ds"}}]}]}]}}`), &dash); err != nil {
+		t.Fatal(err)
+	}
+	c := New(config.GrafanaConfig{MaxPanels: 2, MaxQueries: 2, AllowedHosts: []string{"example.com"}})
+	plans := c.buildQueries(&dash, &PanelLink{Vars: map[string][]string{}}, "CPU开机失败")
+	if len(plans) != 2 {
+		t.Fatalf("plans: %+v", plans)
+	}
+	for _, p := range plans {
+		if !strings.Contains(p.panel, "PCS") {
+			t.Fatalf("PCS starved: %+v", plans)
+		}
+	}
+}
+
+func TestBuildQueriesIncludesRawPCSWords(t *testing.T) {
+	var dash dashboardResponse
+	err := json.Unmarshal([]byte(`{"dashboard":{"panels":[{"id":1,"title":"PCS","panels":[{"id":2,"title":"型号","targets":[{"query":"from(bucket: \"${bucket}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn:(r)=>r.deviceId==\"${deviceId}\" and r._field==\"pcs_{i}_type_model\") |> last() |> keep(columns: [\"_value\"])","datasource":{"type":"influxdb","uid":"ds"}}]}]}]}}`), &dash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans := newClient(t, "example.com").buildQueries(&dash, &PanelLink{Vars: map[string][]string{"bucket": {"ems"}, "deviceId": {"device-a"}}}, "PCS故障")
+	if len(plans) != 2 {
+		t.Fatalf("missing raw plan: %+v", plans)
+	}
+	raw := plans[1]
+	if raw.panel != "PCS 原始故障/告警字" || !strings.Contains(raw.source, "fault_bit_") || !strings.Contains(raw.source, "device-a") || strings.Contains(raw.source, "keep(columns") || strings.Contains(raw.source, "last()") {
+		t.Fatal(raw.source)
+	}
+}
