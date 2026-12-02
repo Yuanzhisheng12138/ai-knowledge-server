@@ -202,3 +202,15 @@ func TestCombineAllowsUnconfiguredEmbedding(t *testing.T) {
 		t.Fatalf("results = %d, want 1", len(results))
 	}
 }
+
+func TestEventIdentifiers(t *testing.T) {
+	if got := EventIdentifiers("device_type_code=118 power=27"); len(got) != 1 || got[0] != "device_type_code=118" {
+		t.Fatalf("identifiers: %v", got)
+	}
+	if got := EventIdentifiers("Copia-TAL-60kW 故障"); len(got) != 2 || got[0] != "device_type=Copia-TAL-60kW" {
+		t.Fatalf("model: %v", got)
+	}
+	if got := EventIdentifiers("power 118 at 08:47"); len(got) != 0 {
+		t.Fatalf("unexpected: %v", got)
+	}
+}

@@ -211,3 +211,38 @@ func TestStructuralChunkHeadingOnlyDocument(t *testing.T) {
 		t.Fatalf("text = %q, want %q", got, want)
 	}
 }
+
+func TestCSVModelGroupsPreserveHeadersAndRows(t *testing.T) {
+	rows := [][]string{{"device_type_code", "device_type", "event_level", "event_description"}}
+	for i := 0; i < 100; i++ {
+		rows = append(rows, []string{"118", "Copia-TAL-60kW", "Fault", fmt.Sprintf("fault-%d", i)})
+	}
+	rows = append(rows, []string{"0", "Other", "Fault", "other-fault"})
+	b := tableBlock(rows, 0)
+	b.Meta = map[string]any{"header_row": true}
+	chunks := plan([]document.Block{headingBlock(1, "events", 0), b}, defaultTokenConfig(180, 0))
+	if len(chunks) < 3 {
+		t.Fatalf("expected row chunks, got %d", len(chunks))
+	}
+	for _, c := range chunks {
+		if !strings.Contains(c.Text, "device_type_code | device_type") {
+			t.Fatal("missing header")
+		}
+		if strings.Contains(c.Text, "Copia-TAL-60kW") && strings.Contains(c.Text, "other-fault") {
+			t.Fatal("mixed models")
+		}
+	}
+	for _, r := range rows[1:] {
+		count := 0
+		for _, c := range chunks {
+			for _, line := range strings.Split(c.Text, "\n") {
+				if line == strings.Join(r, " | ") {
+					count++
+				}
+			}
+		}
+		if count != 1 {
+			t.Fatalf("row %v occurred %d times", r, count)
+		}
+	}
+}

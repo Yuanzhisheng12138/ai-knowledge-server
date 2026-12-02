@@ -25,9 +25,11 @@ type Config struct {
 	S3        S3Config        `yaml:"s3"`
 	Parser    ParserConfig    `yaml:"parser"`
 	LLM       LLMConfig       `yaml:"llm"`
+	Vision    VisionConfig    `yaml:"vision"`
 	Embedding EmbeddingConfig `yaml:"embedding"`
 	Rerank    RerankConfig    `yaml:"rerank"`
 	Retrieval RetrievalConfig `yaml:"retrieval"`
+	Grafana   GrafanaConfig   `yaml:"grafana"`
 	Chunk     ChunkConfig     `yaml:"chunk"`
 	JWT       JWTConfig       `yaml:"jwt"`
 	Task      TaskConfig      `yaml:"task"`
@@ -172,6 +174,49 @@ type RerankConfig struct {
 	TimeoutSeconds int  `yaml:"timeout_seconds"`
 }
 
+// VisionConfig 决定「监控截图 -> 结构化观测证据」的视觉模型接入方式。
+//
+// BaseURL / APIKey 留空时自动回落到 LLM 的配置：多数 OpenAI 兼容网关
+// 同时提供多模态模型，无需重复配置地址与密钥。
+type VisionConfig struct {
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"`
+	// Model 是多模态模型名，默认 qwen3.5-ocr（可解析图表与表格并输出 JSON）。
+	Model string `yaml:"model"`
+	// MaxImageBytes 是单张图片体积上限（默认 8 MiB）。
+	MaxImageBytes int64 `yaml:"max_image_bytes"`
+	// MaxImagesPerMessage 是单条提问允许附带的截图数量（默认 3）。
+	MaxImagesPerMessage int `yaml:"max_images_per_message"`
+	// TimeoutSeconds 是单次视觉调用超时（默认 60 秒）。
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// AllowLinkFetch 为 true 时，面板链接会被下载成图片再走视觉解析。
+	// 关闭时链接只作为文本参考传给对话模型，避免服务端发起任意请求。
+	AllowLinkFetch bool `yaml:"allow_link_fetch"`
+	// AllowedHosts 是链接下载的主机白名单（支持子域，如 grafana.example.com）。
+	AllowedHosts []string `yaml:"allowed_hosts"`
+	// RenderWidth / RenderHeight 是把面板地址转成 render 出图时的宽高（默认 1200x700）。
+	RenderWidth  int `yaml:"render_width"`
+	RenderHeight int `yaml:"render_height"`
+}
+
+// GrafanaConfig 控制「面板链接 -> Grafana API 取数」。
+//
+// AllowedHosts 为空时回落到 VISION_ALLOWED_HOSTS：两者通常是同一批内部监控域名。
+type GrafanaConfig struct {
+	// Token 是只读 token（可选）；Grafana 开放匿名访问时留空即可。
+	Token string `yaml:"token"`
+	// AllowedHosts 是允许请求的 Grafana 主机（支持子域）。
+	AllowedHosts []string `yaml:"allowed_hosts"`
+	// TimeoutSeconds 是单次 API 调用超时。
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+	// MaxPanels 是单次最多读取的面板数（默认 20）。
+	MaxPanels int `yaml:"max_panels"`
+	// MaxQueries 是单次最多执行的查询语句数（默认 50）。
+	MaxQueries int `yaml:"max_queries"`
+	// MaxDataPoints 是每个查询的最大采样点数（默认 200）。
+	MaxDataPoints int `yaml:"max_data_points"`
+}
+
 // RetrievalConfig 是混合检索参数（文档 12.1 / 12.7）。
 type RetrievalConfig struct {
 	VectorTopK  int `yaml:"vector_top_k"`
@@ -218,15 +263,24 @@ func Default() *Config {
 			TimeoutSeconds: 30,
 		},
 		Rerank: RerankConfig{TimeoutSeconds: 30},
+		Vision: VisionConfig{
+			Model:               "qwen3.5-ocr",
+			MaxImageBytes:       8 << 20,
+			MaxImagesPerMessage: 3,
+			TimeoutSeconds:      60,
+			RenderWidth:         1200,
+			RenderHeight:        700,
+		},
 		Retrieval: RetrievalConfig{
 			VectorTopK:  30,
 			KeywordTopK: 30,
 			FusionK:     60,
 			RerankTopN:  5,
 		},
-		Chunk: ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
-		JWT:   JWTConfig{TTLHours: 72},
-		Task:  TaskConfig{PollIntervalSeconds: 2},
+		Grafana: GrafanaConfig{TimeoutSeconds: 30, MaxPanels: 20, MaxQueries: 50, MaxDataPoints: 200},
+		Chunk:   ChunkConfig{SizeTokens: 512, OverlapTokens: 64},
+		JWT:     JWTConfig{TTLHours: 72},
+		Task:    TaskConfig{PollIntervalSeconds: 2},
 	}
 }
 
@@ -344,6 +398,65 @@ func (c *Config) RerankTimeout() time.Duration {
 	return secondsOrDefault(c.Rerank.TimeoutSeconds, 30)
 }
 
+// VisionResolved 返回补齐回落值后的视觉配置。
+//
+// BaseURL / APIKey 未单独配置时复用 LLM 的取值：同一个 OpenAI 兼容网关
+// 通常同时暴露对话模型与多模态模型。
+func (c *Config) VisionResolved() VisionConfig {
+	out := c.Vision
+	if strings.TrimSpace(out.BaseURL) == "" {
+		out.BaseURL = c.LLM.BaseURL
+	}
+	if strings.TrimSpace(out.APIKey) == "" {
+		out.APIKey = c.LLM.APIKey
+	}
+	if strings.TrimSpace(out.Model) == "" {
+		out.Model = "qwen3.5-ocr"
+	}
+	if out.MaxImageBytes <= 0 {
+		out.MaxImageBytes = 8 << 20
+	}
+	if out.MaxImagesPerMessage <= 0 {
+		out.MaxImagesPerMessage = 3
+	}
+	if out.TimeoutSeconds <= 0 {
+		out.TimeoutSeconds = 60
+	}
+	if out.RenderWidth <= 0 {
+		out.RenderWidth = 1200
+	}
+	if out.RenderHeight <= 0 {
+		out.RenderHeight = 700
+	}
+	return out
+}
+
+// GrafanaResolved 返回补齐回落值后的 Grafana 配置。
+func (c *Config) GrafanaResolved() GrafanaConfig {
+	out := c.Grafana
+	if len(out.AllowedHosts) == 0 {
+		out.AllowedHosts = c.VisionResolved().AllowedHosts
+	}
+	if out.TimeoutSeconds <= 0 {
+		out.TimeoutSeconds = 30
+	}
+	if out.MaxPanels <= 0 {
+		out.MaxPanels = 20
+	}
+	if out.MaxQueries <= 0 {
+		out.MaxQueries = 50
+	}
+	if out.MaxDataPoints <= 0 {
+		out.MaxDataPoints = 200
+	}
+	return out
+}
+
+// VisionTimeout 返回视觉解析调用超时。
+func (c *Config) VisionTimeout() time.Duration {
+	return time.Duration(c.VisionResolved().TimeoutSeconds) * time.Second
+}
+
 // TaskPollInterval 返回任务轮询间隔。
 func (c *Config) TaskPollInterval() time.Duration {
 	return secondsOrDefault(c.Task.PollIntervalSeconds, 2)
@@ -420,6 +533,23 @@ func applyEnv(c *Config) {
 	}
 	setInt(&c.Rerank.TimeoutSeconds, "RERANK_TIMEOUT_SECONDS")
 
+	setString(&c.Vision.BaseURL, "VISION_BASE_URL")
+	setString(&c.Vision.APIKey, "VISION_API_KEY")
+	setString(&c.Vision.Model, "VISION_MODEL")
+	setInt64(&c.Vision.MaxImageBytes, "VISION_MAX_IMAGE_BYTES")
+	setInt(&c.Vision.MaxImagesPerMessage, "VISION_MAX_IMAGES_PER_MESSAGE")
+	setInt(&c.Vision.TimeoutSeconds, "VISION_TIMEOUT_SECONDS")
+	setBool(&c.Vision.AllowLinkFetch, "VISION_ALLOW_LINK_FETCH")
+	setCSV(&c.Vision.AllowedHosts, "VISION_ALLOWED_HOSTS")
+	setString(&c.Grafana.Token, "GRAFANA_TOKEN")
+	setCSV(&c.Grafana.AllowedHosts, "GRAFANA_ALLOWED_HOSTS")
+	setInt(&c.Grafana.TimeoutSeconds, "GRAFANA_TIMEOUT_SECONDS")
+	setInt(&c.Grafana.MaxPanels, "GRAFANA_MAX_PANELS")
+	setInt(&c.Grafana.MaxQueries, "GRAFANA_MAX_QUERIES")
+	setInt(&c.Grafana.MaxDataPoints, "GRAFANA_MAX_DATA_POINTS")
+	setInt(&c.Vision.RenderWidth, "VISION_RENDER_WIDTH")
+	setInt(&c.Vision.RenderHeight, "VISION_RENDER_HEIGHT")
+
 	setInt(&c.Retrieval.VectorTopK, "RETRIEVAL_VECTOR_TOP_K")
 	setInt(&c.Retrieval.KeywordTopK, "RETRIEVAL_KEYWORD_TOP_K")
 	setInt(&c.Retrieval.FusionK, "RETRIEVAL_FUSION_K")
@@ -462,4 +592,45 @@ func setInt(dst *int, key string) {
 		return
 	}
 	*dst = n
+}
+
+func setInt64(dst *int64, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return
+	}
+	*dst = n
+}
+
+func setBool(dst *bool, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		return
+	}
+	*dst = b
+}
+
+// setCSV 解析逗号分隔的列表，忽略空项。
+func setCSV(dst *[]string, key string) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return
+	}
+	items := make([]string, 0, 4)
+	for _, part := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			items = append(items, trimmed)
+		}
+	}
+	if len(items) > 0 {
+		*dst = items
+	}
 }

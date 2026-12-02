@@ -45,8 +45,12 @@ func buildPlannedChunks(parsed *document.ParseResult, cfg ChunkingConfig) []plan
 		case "heading":
 			p.addHeading(block.Level, strings.TrimSpace(block.Text))
 		case "table":
-			// 表格原子成块，即使超过预算也不切分。
-			p.addAtomic(blockText(block), block.Page)
+			// CSV 分行切分；其他格式维持现有表格行为。
+			if block.Meta["header_row"] == true && block.Table != nil && len(block.Table.Rows) > 0 {
+				p.addCSV(block)
+			} else {
+				p.addAtomic(blockText(block), block.Page)
+			}
 		default:
 			p.addText(blockText(block), block.Page)
 		}
@@ -210,4 +214,39 @@ func chunkTexts(chunks []chunk.Chunk) []string {
 		}
 	}
 	return out
+}
+
+// addCSV repeats headers and identifiers while preserving complete rows and model boundaries.
+func (p *chunkPlanner) addCSV(block document.Block) {
+	p.flush()
+	rows := block.Table.Rows
+	header := rows[0]
+	columns := map[string]int{}
+	for index, name := range header {
+		columns[strings.ToLower(strings.TrimSpace(name))] = index
+	}
+	prefix := strings.Join(header, " | ")
+	body, group := "", ""
+	for _, row := range rows[1:] {
+		identifiers := []string{}
+		for _, key := range []string{"device_type_code", "device_type", "device_type_name", "event_level"} {
+			if index, ok := columns[key]; ok && index < len(row) {
+				identifiers = append(identifiers, key+"="+strings.TrimSpace(row[index])+";")
+			}
+		}
+		nextGroup := strings.Join(identifiers, " ")
+		line := strings.Join(row, " | ")
+		if body != "" && (group != nextGroup || !p.fits(group+"\n"+prefix+"\n"+body+"\n"+line)) {
+			p.emit(group+"\n"+prefix+"\n"+body, block.Page)
+			body = ""
+		}
+		group = nextGroup
+		if body != "" {
+			body += "\n"
+		}
+		body += line
+	}
+	if body != "" {
+		p.emit(group+"\n"+prefix+"\n"+body, block.Page)
+	}
 }

@@ -147,6 +147,26 @@ func TestKeywordSearchIntegration(t *testing.T) {
 		})
 	}
 
+	t.Run("exact event identity", func(t *testing.T) {
+		for index, content := range []string{
+			"device_type_code=118; device_type=Copia-TAL-60kW; event_level=Fault; BUS imbalance",
+			"device_type_code=1180; device_type=Copia-TAL-60kW-Pro; event_level=Fault; other model",
+		} {
+			if err := tx.Exec(`INSERT INTO document_chunks(document_id,knowledge_base_id,chunk_index,content,page) VALUES(?,?,?,?,0)`, docID, kbID, 100+index, content).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, query := range []string{"Copia-TAL-60kW", "device_type_code=118", "device_type_code=999 Copia-TAL-60kW"} {
+			results, err := svc.Search(ctx, kbUUID, query, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(results) != 1 || !strings.Contains(results[0].Content, "device_type_code=118;") {
+				t.Fatalf("query %q wrong results: %+v", query, results)
+			}
+		}
+	})
+
 }
 
 func pageText(page *int) any {

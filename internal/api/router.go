@@ -8,6 +8,7 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/config"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/document"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/observation"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rag"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
 	"github.com/gin-gonic/gin"
@@ -26,6 +27,8 @@ type Deps struct {
 	Retrieval *retrieval.Service
 	RAG       *rag.Service
 	Chat      *chat.Service
+	// Observations 处理提问附带的监控截图 / 面板链接；为 nil 时该能力关闭。
+	Observations *observation.Service
 }
 
 // Server 承载 HTTP handler 的依赖。
@@ -78,8 +81,10 @@ func NewRouter(deps Deps) *gin.Engine {
 
 		authed.POST("/chat/sessions", s.createChatSession)
 		authed.GET("/chat/sessions", s.listChatSessions)
+		authed.DELETE("/chat/sessions/:id", s.deleteChatSession)
 		authed.GET("/chat/sessions/:id/messages", s.listMessages)
 		authed.POST("/chat/sessions/:id/messages", s.postMessage)
+		authed.GET("/attachments/:id/content", s.attachmentContent)
 	}
 
 	return r
