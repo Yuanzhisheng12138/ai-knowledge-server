@@ -238,6 +238,39 @@ pending -> parsing -> chunking -> embedding -> ready
 }
 ```
 
+## 设置（只读）
+
+### GET /settings/models
+
+返回后端运行时实际生效的模型与检索配置。**密钥一律不回显**，只给出是否已注入。
+
+```json
+{
+  "models": [
+    {
+      "kind": "embedding",
+      "label": "向量模型",
+      "configured": true,
+      "model": "bge-m3",
+      "base_url": "http://xinference:9997",
+      "location": "local",
+      "detail": ["1024 维", "批量 8 条/请求", "用于文档入库与检索的向量计算"]
+    }
+  ],
+  "retrieval": {"vector_top_k": 30, "keyword_top_k": 30, "fusion_k": 60,
+                "rerank_top_n": 5, "chunk_tokens": 512, "overlap_tokens": 64},
+  "secrets": {"LLM_API_KEY": true, "EMBEDDING_API_KEY": false,
+              "RERANK_API_KEY": false, "VISION_API_KEY": true}
+}
+```
+
+说明：
+
+- `kind` 取值 `llm` / `embedding` / `rerank` / `vision`。
+- `base_url` 已脱敏，只保留 `scheme://host[:port]`，不含路径与凭证。
+- `location` 为 `local`（compose 内部服务，如 xinference）/ `external`（外部网关）/ `unset`。
+- `note` 在端点未配置时给出降级说明。
+
 ## 聊天
 
 ### POST /chat/sessions

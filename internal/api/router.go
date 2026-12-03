@@ -65,6 +65,8 @@ func NewRouter(deps Deps) *gin.Engine {
 	authed.Use(s.requireAuth())
 	{
 		authed.GET("/auth/me", s.me)
+		// 只读模型配置视图：密钥一律不回显。
+		authed.GET("/settings/models", s.modelSettings)
 
 		authed.GET("/knowledge-bases", s.listKnowledgeBases)
 		authed.POST("/knowledge-bases", s.createKnowledgeBase)
