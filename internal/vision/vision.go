@@ -49,6 +49,17 @@ type Series struct {
 	Points []string `json:"points"`
 }
 
+type CurveSample struct {
+	TimeMS int64
+	Value  float64
+}
+
+// Curve contains the timestamped samples returned by a Grafana query.
+type Curve struct {
+	Name, Unit string
+	Samples    []CurveSample
+}
+
 // Evidence 是从截图中抽取出的结构化观测事实。
 //
 // 约定：值为 "未标注" 表示图上确实没有该信息，模型不得猜数。
@@ -62,6 +73,8 @@ type Evidence struct {
 	PeakValue     string              `json:"peak_value"`
 	Threshold     string              `json:"threshold"`
 	Series        []Series            `json:"series"`
+	CurveFacts    []string            `json:"curve_facts,omitempty"`
+	Curves        []Curve             `json:"-"`
 	Table         []map[string]string `json:"table"`
 	Facts         []string            `json:"facts"`
 	PromQL        string              `json:"promql"`
@@ -79,6 +92,7 @@ func (e *Evidence) Empty() bool {
 		strings.TrimSpace(e.PeakValue) == "" &&
 		len(e.Facts) == 0 &&
 		len(e.Series) == 0 &&
+		len(e.CurveFacts) == 0 &&
 		len(e.Table) == 0 &&
 		strings.TrimSpace(e.Notes) == ""
 }
