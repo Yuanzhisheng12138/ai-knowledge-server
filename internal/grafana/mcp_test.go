@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/config"
 	"github.com/google/uuid"
@@ -28,7 +27,7 @@ func TestMCPReadsInfluxFramesForConfiguredKnowledgeBase(t *testing.T) {
 	mcp.AddTool(server, &mcp.Tool{Name: "run_panel_query"}, func(_ context.Context, _ *mcp.CallToolRequest, params args) (*mcp.CallToolResult, any, error) {
 		received <- params
 		var evidence map[string]any
-		if err := json.Unmarshal([]byte(`{"dashboardUid":"pcs","results":{"7":{"panelTitle":"PCS 状态","datasourceType":"influxdb","results":{"rawFrames":[{"schema":{"fields":[{"name":"time","type":"time"},{"name":"fault_bit_0","labels":{"deviceIndex":"3"}}]},"data":{"values":[[1000,2000,3000],[2,null,3]]}}]}}}}`), &evidence); err != nil {
+		if err := json.Unmarshal([]byte(`{"dashboardUid":"pcs","results":{"7":{"panelTitle":"PCS 状态","datasourceType":"influxdb","results":{"rawFrames":[{"schema":{"fields":[{"name":"time","type":"time"},{"name":"fault_bit_0","labels":{"deviceIndex":"3"}}]},"data":{"values":[[1767261600100,1767261600200,1767261600300],[2,null,3]]}}]}}}}`), &evidence); err != nil {
 			return nil, nil, err
 		}
 		return nil, evidence, nil
@@ -45,7 +44,7 @@ func TestMCPReadsInfluxFramesForConfiguredKnowledgeBase(t *testing.T) {
 
 	kb := uuid.New()
 	targetJSON, err := json.Marshal([]MCPTarget{{
-		Alias: "pcs-3", KnowledgeID: kb, URL: "https://grafana.example/d/pcs/pcs?viewPanel=7&var-deviceId=dev3", QueryIndex: 1,
+		Alias: "pcs-3", KnowledgeID: kb, URL: "https://grafana.example/d/pcs/pcs?viewPanel=7&var-deviceId=dev3&from=1767261600000&to=1767265200000", QueryIndex: 1,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +64,7 @@ func TestMCPReadsInfluxFramesForConfiguredKnowledgeBase(t *testing.T) {
 	if !ok {
 		t.Fatal("configured target missing")
 	}
-	evidence, source, err := client.Evidence(context.Background(), target, time.Hour)
+	evidence, source, err := client.Evidence(context.Background(), target, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +80,10 @@ func TestMCPReadsInfluxFramesForConfiguredKnowledgeBase(t *testing.T) {
 	row := evidence.Table[0]
 	if row["最小"] != "2" || row["最后值"] != "3" || row["样本数"] != "2" || row["字段"] != "fault_bit_0 - 3#" {
 		t.Fatalf("missing sample must not become zero: %#v", row)
+	}
+	if len(evidence.Curves) != 1 || len(evidence.CurveFacts) != 1 || len(evidence.Curves[0].Samples) != 2 ||
+		evidence.Curves[0].Samples[1].TimeMS != 1767261600300 {
+		t.Fatalf("MCP timestamps and loss of the null sample: %+v", evidence.Curves)
 	}
 }
 

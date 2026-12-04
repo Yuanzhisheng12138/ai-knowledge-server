@@ -262,6 +262,7 @@ func (s *Server) postMessage(c *gin.Context) {
 			parallelPanels = 4
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, timeout)
+		queryTime := time.Now()
 		var queries sync.WaitGroup
 		workers := make(chan struct{}, parallelPanels)
 		for i, target := range grafanaTargets {
@@ -275,7 +276,7 @@ func (s *Server) postMessage(c *gin.Context) {
 					evidences[i] = panelEvidence{source: target.URL, reason: "Grafana 取证超时"}
 					return
 				}
-				evidence, source, _, err := s.GrafanaMCP.PanelEvidence(queryCtx, target, grafanaWindow)
+				evidence, source, _, err := s.GrafanaMCP.PanelEvidenceAt(queryCtx, target, grafanaWindow, queryTime)
 				reason := ""
 				if evidence != nil && target.MiniDashboard != "" {
 					evidence.Notes = "mini Dashboard：" + target.MiniDashboard + "；" + evidence.Notes
@@ -320,12 +321,17 @@ func (s *Server) postMessage(c *gin.Context) {
 		}
 	}
 
+	var grafanaScope string
+	if len(grafanaTargets) > 0 {
+		grafanaScope = grafanaTargets[0].TroubleshootingScope
+	}
 	answer, streamErr := s.RAG.Stream(ctx, rag.Query{
-		KnowledgeBaseID:        conv.KnowledgeBaseID,
-		Question:               question,
-		History:                toLLMMessages(history),
-		Observations:           toObservations(records),
-		HistoricalObservations: historical,
+		KnowledgeBaseID:             conv.KnowledgeBaseID,
+		Question:                    question,
+		History:                     toLLMMessages(history),
+		Observations:                toObservations(records),
+		HistoricalObservations:      historical,
+		GrafanaTroubleshootingScope: grafanaScope,
 	}, emit)
 
 	// 客户端断开或上游失败时仍尽量保存已生成的部分内容。
