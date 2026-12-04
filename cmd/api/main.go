@@ -120,9 +120,12 @@ func main() {
 		log.Fatal().Err(err).Msg("invalid Grafana MCP configuration")
 	}
 	if !grafanaCfg.MCPUpstreamAuth && grafanaCfg.Token == "" {
-		panelClient = panelClient.WithAnonymousTransport()
+		panelClient, err = panelClient.WithAnonymousTransport(grafanaCfg.AnonymousPrivateOrigins, grafanaCfg.MiniDashboardSharedOrigins...)
+		if err != nil {
+			log.Fatal().Err(err).Msg("invalid anonymous Grafana private routes")
+		}
 		grafanaMCP = grafanaMCP.WithAnonymousClient(panelClient)
-		log.Info().Msg("anonymous Grafana queries enabled for public addresses")
+		log.Info().Int("private_routes", len(grafanaCfg.AnonymousPrivateOrigins)).Msg("anonymous Grafana queries enabled")
 	}
 	observationService := observation.NewService(gormDB, store, visionAnalyzer, panelClient, visionCfg, log)
 

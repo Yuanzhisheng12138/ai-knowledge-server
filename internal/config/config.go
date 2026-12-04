@@ -203,12 +203,14 @@ type VisionConfig struct {
 //
 // AllowedHosts 为空时回落到 VISION_ALLOWED_HOSTS：两者通常是同一批内部监控域名。
 type GrafanaConfig struct {
-	MCPURL          string `yaml:"mcp_url"`
-	MCPToken        string `yaml:"mcp_token"`
-	MCPTargets      string `yaml:"mcp_targets"`
-	MCPScopes       string `yaml:"mcp_scopes"`
-	MCPAnonymousURL string `yaml:"mcp_anonymous_url"`
-	MCPUpstreamAuth bool   `yaml:"mcp_upstream_auth_configured"`
+	MiniDashboardSharedOrigins []string `yaml:"mini_dashboard_shared_origins"`
+	AnonymousPrivateOrigins    []string `yaml:"anonymous_private_origins"`
+	MCPURL                     string   `yaml:"mcp_url"`
+	MCPToken                   string   `yaml:"mcp_token"`
+	MCPTargets                 string   `yaml:"mcp_targets"`
+	MCPScopes                  string   `yaml:"mcp_scopes"`
+	MCPAnonymousURL            string   `yaml:"mcp_anonymous_url"`
+	MCPUpstreamAuth            bool     `yaml:"mcp_upstream_auth_configured"`
 	// Token 是只读 token（可选）；Grafana 开放匿名访问时留空即可。
 	Token string `yaml:"token"`
 	// AllowedHosts 是允许请求的 Grafana 主机（支持子域）。
@@ -555,6 +557,8 @@ func applyEnv(c *Config) {
 	setString(&c.Grafana.MCPAnonymousURL, "GRAFANA_MCP_ANONYMOUS_URL")
 	setBool(&c.Grafana.MCPUpstreamAuth, "GRAFANA_MCP_UPSTREAM_AUTH_CONFIGURED")
 	setCSV(&c.Grafana.AllowedHosts, "GRAFANA_ALLOWED_HOSTS")
+	setCSV(&c.Grafana.AnonymousPrivateOrigins, "GRAFANA_ANONYMOUS_PRIVATE_ORIGINS")
+	setCSV(&c.Grafana.MiniDashboardSharedOrigins, "GRAFANA_MINI_DASHBOARD_SHARED_ORIGINS")
 	setInt(&c.Grafana.TimeoutSeconds, "GRAFANA_TIMEOUT_SECONDS")
 	setInt(&c.Grafana.MaxPanels, "GRAFANA_MAX_PANELS")
 	setInt(&c.Grafana.MaxQueries, "GRAFANA_MAX_QUERIES")
