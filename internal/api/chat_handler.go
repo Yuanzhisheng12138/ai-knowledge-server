@@ -6,9 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/chat"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/grafana"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/llm"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/model"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/observation"
@@ -130,7 +135,7 @@ func (s *Server) postMessage(c *gin.Context) {
 		return
 	}
 	if content == "" {
-		content = "请分析我附带的监控截图，指出异常指标、时间区间与可能原因。"
+		content = "请分析我附带的监控资料，指出异常指标、时间区间与可能原因。"
 	}
 
 	ctx := c.Request.Context()
@@ -141,6 +146,70 @@ func (s *Server) postMessage(c *gin.Context) {
 		s.serviceError(c, err)
 		return
 	}
+	if strings.HasPrefix(content, "/grafana") || grafanaChatURL.MatchString(content) ||
+		slices.ContainsFunc(inputs, func(input observation.Input) bool { return input.Kind == model.AttachmentKindLink }) {
+		s = s.bindGrafanaScopes(c, conv.KnowledgeBaseID)
+		if s == nil {
+			return
+		}
+	}
+	question := content
+	var grafanaAlias string
+	var grafanaTarget grafana.MCPTarget
+	var grafanaTargets []grafana.MCPTarget
+	var grafanaWindow time.Duration
+	commandLine, remaining, _ := strings.Cut(content, "\n")
+	if fields := strings.Fields(commandLine); len(fields) > 0 && fields[0] == "/grafana" {
+		if len(fields) != 3 {
+			s.badRequest(c, "用法：/grafana <面板别名> <最近时长，例如 1h>，问题写在下一行")
+			return
+		}
+		grafanaAlias = fields[1]
+		grafanaWindow, err = time.ParseDuration(fields[2])
+		if err != nil || grafanaWindow < time.Minute || grafanaWindow > 24*time.Hour {
+			s.badRequest(c, "Grafana 查询时长须在 1m 到 24h 之间")
+			return
+		}
+		if err := s.Knowledge.Authorize(ctx, userID, conv.KnowledgeBaseID); err != nil {
+			s.serviceError(c, err)
+			return
+		}
+		target, found, err := s.findGrafanaTarget(ctx, conv.KnowledgeBaseID, grafanaAlias)
+		if err != nil {
+			s.internalError(c, err)
+			return
+		}
+		if !found || s.Observations == nil {
+			s.badRequest(c, "此知识库未配置该 Grafana 面板别名")
+			return
+		}
+		grafanaTarget = target
+
+		question = strings.TrimSpace(remaining)
+		if question == "" {
+			question = "请分析刚查询到的 Grafana 面板，指出主要变化、异常及其时间。"
+		}
+	}
+	if s.Observations != nil && s.GrafanaMCP.HasScope(conv.KnowledgeBaseID) {
+		var consumed int
+		grafanaTargets, consumed, err = s.resolveChatGrafana(ctx, userID, conv.KnowledgeBaseID, grafanaTarget, content, inputs)
+		if err != nil {
+			if errors.Is(err, knowledge.ErrForbidden) || errors.Is(err, knowledge.ErrNotFound) {
+				s.serviceError(c, err)
+			} else {
+				s.badRequest(c, err.Error())
+			}
+			return
+		}
+		if consumed >= 0 {
+			inputs = append(inputs[:consumed], inputs[consumed+1:]...)
+		}
+	}
+	if len(grafanaTargets) > 0 && len(inputs) > s.Observations.MaxAttachments() {
+		s.badRequest(c, "Grafana 证据与附件合计超过单条消息上限")
+		return
+	}
+
 	history, err := s.Chat.History(ctx, conv.ID, 10)
 	if err != nil {
 		s.internalError(c, err)
@@ -159,7 +228,7 @@ func (s *Server) postMessage(c *gin.Context) {
 	// 视觉抽取失败或未配置时只降级，不阻断提问。
 	var records []observation.Record
 	if len(inputs) > 0 && s.Observations != nil {
-		records, err = s.Observations.Ingest(ctx, conv.ID, userMsg.ID, content, inputs)
+		records, err = s.Observations.Ingest(ctx, conv.ID, userMsg.ID, question, inputs)
 		if err != nil {
 			if errors.Is(err, observation.ErrTooManyAttachments) ||
 				errors.Is(err, observation.ErrEmptyAttachment) ||
@@ -171,6 +240,68 @@ func (s *Server) postMessage(c *gin.Context) {
 			s.Log.Error().Err(err).Str("conversation_id", conv.ID.String()).Msg("ingest attachments failed")
 			s.internalError(c, err)
 			return
+		}
+	}
+
+	if len(grafanaTargets) > 0 {
+		// Keep query fan-out bounded across routed panels and their inner
+		// datasource queries. Save evidence in the same order as routing.
+		type panelEvidence struct {
+			value          *vision.Evidence
+			source, reason string
+		}
+		evidences := make([]panelEvidence, len(grafanaTargets))
+		sourceType := "grafana-mcp"
+		if s.GrafanaMCP.UsesAnonymousTransport() {
+			sourceType = "grafana-api"
+		}
+		timeout := 45 * time.Second
+		parallelPanels := 2
+		if len(grafanaTargets) > 12 && grafanaTargets[0].MiniDashboard != "" {
+			timeout = 2 * time.Minute
+			parallelPanels = 4
+		}
+		queryCtx, cancel := context.WithTimeout(ctx, timeout)
+		var queries sync.WaitGroup
+		workers := make(chan struct{}, parallelPanels)
+		for i, target := range grafanaTargets {
+			queries.Add(1)
+			go func() {
+				defer queries.Done()
+				select {
+				case workers <- struct{}{}:
+					defer func() { <-workers }()
+				case <-queryCtx.Done():
+					evidences[i] = panelEvidence{source: target.URL, reason: "Grafana 取证超时"}
+					return
+				}
+				evidence, source, _, err := s.GrafanaMCP.PanelEvidence(queryCtx, target, grafanaWindow)
+				reason := ""
+				if evidence != nil && target.MiniDashboard != "" {
+					evidence.Notes = "mini Dashboard：" + target.MiniDashboard + "；" + evidence.Notes
+				}
+				if err != nil {
+					s.Log.Warn().Err(err).Str("alias", target.Alias).Msg("Grafana MCP query failed")
+					reason = "Grafana 取数失败，请核对服务连接和面板配置"
+					if errors.Is(err, grafana.ErrDestinationNotAllowed) {
+						reason = grafana.ErrDestinationNotAllowed.Error()
+					}
+					if errors.Is(err, grafana.ErrNoData) {
+						reason = "Grafana 查询完成，但所选时段没有可用数据"
+					}
+				}
+				evidences[i] = panelEvidence{value: evidence, source: source, reason: reason}
+			}()
+		}
+		queries.Wait()
+		cancel()
+		for i, data := range evidences {
+			record, err := s.Observations.SaveGrafanaEvidence(ctx, conv.ID, userMsg.ID, grafanaTargets[i].Alias, data.source, sourceType, data.value, data.reason)
+			if err != nil {
+				s.internalError(c, err)
+				return
+			}
+			records = append(records, *record)
 		}
 	}
 
@@ -191,7 +322,7 @@ func (s *Server) postMessage(c *gin.Context) {
 
 	answer, streamErr := s.RAG.Stream(ctx, rag.Query{
 		KnowledgeBaseID:        conv.KnowledgeBaseID,
-		Question:               content,
+		Question:               question,
 		History:                toLLMMessages(history),
 		Observations:           toObservations(records),
 		HistoricalObservations: historical,

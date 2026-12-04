@@ -125,6 +125,19 @@ func (s *Service) Ingest(ctx context.Context, convID, messageID uuid.UUID, quest
 	return records, nil
 }
 
+// SaveGrafanaEvidence 将按需查询的结果或失败原因保存为可引用的会话附件。
+func (s *Service) SaveGrafanaEvidence(ctx context.Context, convID, messageID uuid.UUID, label, source, modelName string, evidence *vision.Evidence, reason string) (*Record, error) {
+	record := &Record{
+		ID: uuid.New(), Kind: model.AttachmentKindLink, Label: label, Filename: label, SourceURL: source,
+		OCRModel: modelName, OCRStatus: model.OCRStatusDone, Evidence: evidence,
+	}
+	if evidence == nil {
+		record.OCRStatus = model.OCRStatusFailed
+		record.OCRError = reason
+	}
+	return s.persist(ctx, convID, messageID, record, nil, "")
+}
+
 func (s *Service) ingestOne(
 	ctx context.Context,
 	convID, messageID uuid.UUID,
@@ -183,11 +196,11 @@ func (s *Service) ingestOne(
 			record.OCRError = grafanaErr.Error()
 		}
 
-		if !s.cfg.AllowLinkFetch {
+		if s.panels.UsesAnonymousTransport() || !s.cfg.AllowLinkFetch {
 			// 未开启链接抓取时只登记 URL，由对话模型把它当作文本参考。
 			record.OCRStatus = model.OCRStatusSkipped
 			if record.OCRError == "" {
-				record.OCRError = "链接解析未开启（VISION_ALLOW_LINK_FETCH=false），仅作为来源参考"
+				record.OCRError = "链接仅作为来源参考"
 			}
 			record.Filename = record.SourceURL
 			return s.persist(ctx, convID, messageID, record, nil, "")

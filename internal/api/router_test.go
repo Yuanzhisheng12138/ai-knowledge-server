@@ -121,3 +121,17 @@ func assertErrorCode(t *testing.T, body []byte, want string) {
 		t.Fatalf("error code = %q, want %q", parsed.Error.Code, want)
 	}
 }
+
+func TestGrafanaSystemSettingsRoutesRemoved(t *testing.T) {
+	router := testRouter()
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			req := httptest.NewRequest(method, "/api/v1/settings/grafana", nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want 404", rec.Code)
+			}
+		})
+	}
+}

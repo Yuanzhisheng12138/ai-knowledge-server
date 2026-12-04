@@ -203,6 +203,12 @@ type VisionConfig struct {
 //
 // AllowedHosts 为空时回落到 VISION_ALLOWED_HOSTS：两者通常是同一批内部监控域名。
 type GrafanaConfig struct {
+	MCPURL          string `yaml:"mcp_url"`
+	MCPToken        string `yaml:"mcp_token"`
+	MCPTargets      string `yaml:"mcp_targets"`
+	MCPScopes       string `yaml:"mcp_scopes"`
+	MCPAnonymousURL string `yaml:"mcp_anonymous_url"`
+	MCPUpstreamAuth bool   `yaml:"mcp_upstream_auth_configured"`
 	// Token 是只读 token（可选）；Grafana 开放匿名访问时留空即可。
 	Token string `yaml:"token"`
 	// AllowedHosts 是允许请求的 Grafana 主机（支持子域）。
@@ -542,6 +548,12 @@ func applyEnv(c *Config) {
 	setBool(&c.Vision.AllowLinkFetch, "VISION_ALLOW_LINK_FETCH")
 	setCSV(&c.Vision.AllowedHosts, "VISION_ALLOWED_HOSTS")
 	setString(&c.Grafana.Token, "GRAFANA_TOKEN")
+	setString(&c.Grafana.MCPURL, "GRAFANA_MCP_URL")
+	setString(&c.Grafana.MCPToken, "GRAFANA_MCP_TOKEN")
+	setString(&c.Grafana.MCPTargets, "GRAFANA_MCP_TARGETS")
+	setString(&c.Grafana.MCPScopes, "GRAFANA_MCP_SCOPES")
+	setString(&c.Grafana.MCPAnonymousURL, "GRAFANA_MCP_ANONYMOUS_URL")
+	setBool(&c.Grafana.MCPUpstreamAuth, "GRAFANA_MCP_UPSTREAM_AUTH_CONFIGURED")
 	setCSV(&c.Grafana.AllowedHosts, "GRAFANA_ALLOWED_HOSTS")
 	setInt(&c.Grafana.TimeoutSeconds, "GRAFANA_TIMEOUT_SECONDS")
 	setInt(&c.Grafana.MaxPanels, "GRAFANA_MAX_PANELS")

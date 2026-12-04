@@ -7,7 +7,9 @@ import (
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/chat"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/config"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/document"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/grafana"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/knowledge"
+	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/llm"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/observation"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/rag"
 	"github.com/Yuanzhisheng12138/ai-knowledge-server/internal/retrieval"
@@ -28,7 +30,9 @@ type Deps struct {
 	RAG       *rag.Service
 	Chat      *chat.Service
 	// Observations 处理提问附带的监控截图 / 面板链接；为 nil 时该能力关闭。
-	Observations *observation.Service
+	Observations  *observation.Service
+	GrafanaMCP    *grafana.MCPClient
+	GrafanaRouter llm.Client
 }
 
 // Server 承载 HTTP handler 的依赖。
@@ -71,6 +75,20 @@ func NewRouter(deps Deps) *gin.Engine {
 		authed.GET("/knowledge-bases", s.listKnowledgeBases)
 		authed.POST("/knowledge-bases", s.createKnowledgeBase)
 		authed.GET("/knowledge-bases/:id", s.getKnowledgeBase)
+		authed.GET("/knowledge-bases/:id/grafana-targets", s.grafanaTargets)
+		authed.POST("/knowledge-bases/:id/grafana-targets", s.createGrafanaTarget)
+		authed.POST("/knowledge-bases/:id/grafana-targets/panels", s.grafanaPanelOptions)
+		authed.GET("/knowledge-bases/:id/grafana-scopes", s.listGrafanaScopes)
+		authed.POST("/knowledge-bases/:id/grafana-scopes", s.addGrafanaScope)
+		authed.DELETE("/knowledge-bases/:id/grafana-scopes/:scopeID", s.deleteGrafanaScope)
+		authed.GET("/knowledge-bases/:id/grafana-mini-dashboards", s.listGrafanaMiniDashboards)
+		authed.POST("/knowledge-bases/:id/grafana-mini-dashboards", s.createGrafanaMiniDashboard)
+		authed.PUT("/knowledge-bases/:id/grafana-mini-dashboards/:miniID", s.updateGrafanaMiniDashboard)
+		authed.DELETE("/knowledge-bases/:id/grafana-mini-dashboards/:miniID", s.deleteGrafanaMiniDashboard)
+		authed.POST("/knowledge-bases/:id/grafana-targets/batch", s.createGrafanaTargetBatch)
+		authed.POST("/knowledge-bases/:id/grafana-targets/test", s.testGrafanaTarget)
+		authed.PUT("/knowledge-bases/:id/grafana-targets/:alias", s.updateGrafanaTarget)
+		authed.DELETE("/knowledge-bases/:id/grafana-targets/:alias", s.deleteGrafanaTarget)
 		authed.PUT("/knowledge-bases/:id", s.updateKnowledgeBase)
 		authed.DELETE("/knowledge-bases/:id", s.deleteKnowledgeBase)
 
