@@ -1,0 +1,1 @@
+ALTER TABLE knowledge_base_grafana_targets DROP COLUMN question_keywords;

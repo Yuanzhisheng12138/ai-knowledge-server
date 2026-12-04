@@ -577,7 +577,7 @@ func TestEvidenceKeepsPCSFaultBeyondFirstFourFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := queryPlan{panel: "PCS 状态"}
-	evidence := buildEvidence("EMS", &PanelLink{DashboardUID: "test"}, []queryPlan{plan}, []queryOutcome{{plan: plan, frames: []frame{f}}}, nil, nil)
+	evidence := buildEvidence("EMS", &PanelLink{DashboardUID: "test"}, []queryPlan{plan}, []queryOutcome{{plan: plan, frames: []frame{f}}}, nil, nil, "Grafana API 实取")
 	if len(evidence.Table) != 6 {
 		t.Fatalf("lost PCS fields: %+v", evidence.Table)
 	}

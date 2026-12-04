@@ -238,6 +238,100 @@ pending -> parsing -> chunking -> embedding -> ready
 }
 ```
 
+## Grafana 面板配置
+
+把监控面板登记到知识库，问答时按需取数。所有接口都要求调用者对该知识库有访问权限，
+越权返回 `404`（不泄露资源是否存在）。主机白名单由 `GRAFANA_ALLOWED_HOSTS` 控制，
+未配置时相关接口返回明确错误。
+
+### GET /knowledge-bases/{id}/grafana-targets
+
+返回该知识库已配置的面板别名。
+
+```json
+{"items":[{"alias":"pcs-status","url":"http://grafana.example.com/d/abc?viewPanel=12","query_index":0,"question_keywords":["故障","告警"],"editable":true}]}
+```
+
+`editable=false` 表示来自环境变量预置（`GRAFANA_MCP_TARGETS`），不能通过接口修改。
+
+### POST /knowledge-bases/{id}/grafana-targets
+
+请求体：`{"alias":"pcs-status","url":"...","query_index":0,"question_keywords":["故障"]}`。
+别名规则：字母/数字开头，允许字母、数字、`_`、`-`，最长 64。返回 `201`。
+
+### PUT /knowledge-bases/{id}/grafana-targets/{alias}
+
+更新已有别名；别名本身不可修改（改别名请删除后重建）。
+
+### DELETE /knowledge-bases/{id}/grafana-targets/{alias}
+
+删除别名，返回 `204`。预置别名不可删除（返回 `403`）。
+
+### POST /knowledge-bases/{id}/grafana-targets/batch
+
+批量导入。请求体：`{"items":[{"alias":"...","url":"..."}]}`，返回导入成功与失败条目，
+重复别名与格式错误会逐条给出原因，不整体失败。
+
+### POST /knowledge-bases/{id}/grafana-targets/panels
+
+列出某个看板下可选的面板，供创建 mini Dashboard 时挑选。
+请求体：`{"url":"看板 URL"}`，返回 `{"items":[{"id":12,"title":"PCS 状态","query_index":0}]}`。
+
+### POST /knowledge-bases/{id}/grafana-targets/test
+
+按别名试取数，用于配置后验证连通性。
+请求体：`{"alias":"pcs-status","window":"1h"}`，返回前若干行字段、值与时间。
+取数失败返回 `502` 并带原始原因。
+
+### GET /knowledge-bases/{id}/grafana-scopes
+
+返回该知识库允许取数的看板 URL 范围（只接受范围内的看板，防止任意 URL）。
+
+### POST /knowledge-bases/{id}/grafana-scopes
+
+请求体：`{"dashboard_url":"http://grafana.example.com/d/abc"}`，返回 `201`。
+同一知识库下同一 URL 重复添加返回 `409`。
+
+### DELETE /knowledge-bases/{id}/grafana-scopes/{scopeID}
+
+删除授权范围，返回 `204`。
+
+### GET /knowledge-bases/{id}/grafana-mini-dashboards
+
+返回精简看板列表：`{"items":[{"id":"uuid","name":"PCS 概览","dashboard_url":"...","panels":[{"id":12,"title":"PCS 状态"}],"keywords":["故障"]}]}`。
+
+### POST /knowledge-bases/{id}/grafana-mini-dashboards
+
+创建精简看板，请求体：`{"name":"PCS 概览","dashboard_url":"...","panels":[...],"keywords":[...]}`。
+名称在同一知识库内唯一（重复返回 `409`），面板数上限 50。返回 `201`。
+
+### PUT /knowledge-bases/{id}/grafana-mini-dashboards/{miniID}
+
+整体更新名称、面板与关键词。
+
+### DELETE /knowledge-bases/{id}/grafana-mini-dashboards/{miniID}
+
+删除，返回 `204`。
+
+## 聊天中的 Grafana 取数
+
+### 斜杠命令
+
+消息内容形如：
+
+```
+/grafana <别名> <最近时长>
+<问题>
+```
+
+- 时长范围 `1m` ~ `24h`，超过范围或格式错误返回 `400` 并给出用法。
+- 别名必须属于当前知识库，否则返回 `400`。
+- 问题留空时使用默认提问"请分析刚查询到的 Grafana 面板…"。
+
+未使用命令时也会自动触发取数：消息含 Grafana 链接、以 `/grafana` 开头，
+或该知识库配置过授权范围。取数结果与失败原因都会作为会话附件持久化，
+前端可在引用里展开查看。
+
 ## 设置（只读）
 
 ### GET /settings/models

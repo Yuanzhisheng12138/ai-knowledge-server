@@ -115,11 +115,14 @@ func main() {
 	}
 	grafanaCfg := cfg.GrafanaResolved()
 	panelClient := grafana.New(grafanaCfg)
-	if panelClient.Enabled() {
-		log.Info().
-			Strs("hosts", grafanaCfg.AllowedHosts).
-			Bool("token", grafanaCfg.Token != "").
-			Msg("grafana panel link extraction enabled")
+	grafanaMCP, err := grafana.NewMCP(grafanaCfg, panelClient)
+	if err != nil {
+		log.Fatal().Err(err).Msg("invalid Grafana MCP configuration")
+	}
+	if !grafanaCfg.MCPUpstreamAuth && grafanaCfg.Token == "" {
+		panelClient = panelClient.WithAnonymousTransport()
+		grafanaMCP = grafanaMCP.WithAnonymousClient(panelClient)
+		log.Info().Msg("anonymous Grafana queries enabled for public addresses")
 	}
 	observationService := observation.NewService(gormDB, store, visionAnalyzer, panelClient, visionCfg, log)
 
@@ -138,16 +141,18 @@ func main() {
 	}, log)
 
 	router := api.NewRouter(api.Deps{
-		Config:       cfg,
-		Log:          log,
-		DB:           gormDB,
-		Auth:         auth.NewManager(cfg.JWT.Secret, cfg.JWTTTL()),
-		Knowledge:    kbService,
-		Documents:    docService,
-		Retrieval:    retrievalService,
-		RAG:          ragService,
-		Chat:         chatService,
-		Observations: observationService,
+		Config:        cfg,
+		Log:           log,
+		DB:            gormDB,
+		Auth:          auth.NewManager(cfg.JWT.Secret, cfg.JWTTTL()),
+		Knowledge:     kbService,
+		Documents:     docService,
+		Retrieval:     retrievalService,
+		RAG:           ragService,
+		Chat:          chatService,
+		Observations:  observationService,
+		GrafanaMCP:    grafanaMCP,
+		GrafanaRouter: chatClient,
 	})
 
 	srv := &http.Server{

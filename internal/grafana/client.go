@@ -114,7 +114,9 @@ func (l *PanelLink) Source() string {
 
 // Client 调用 Grafana HTTP API。
 type Client struct {
+	anonymous     bool
 	token         string
+	tokenHosts    []string
 	hosts         []string
 	maxPanels     int
 	maxQueries    int
@@ -139,17 +141,26 @@ func New(cfg config.GrafanaConfig) *Client {
 	}
 	return &Client{
 		token:         strings.TrimSpace(cfg.Token),
+		tokenHosts:    cfg.AllowedHosts,
 		hosts:         cfg.AllowedHosts,
 		maxPanels:     cfg.MaxPanels,
 		maxQueries:    cfg.MaxQueries,
 		maxDataPoints: cfg.MaxDataPoints,
-		client:        &http.Client{Timeout: timeout},
+		client: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 || req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			},
+		},
 	}
 }
 
 // Enabled 表示配置了可访问的主机白名单。
 func (c *Client) Enabled() bool {
-	return c != nil && len(c.hosts) > 0
+	return c != nil && (c.anonymous || len(c.hosts) > 0)
 }
 
 // ParsePanelLink 解析 Grafana 面板地址并校验主机白名单。
@@ -168,7 +179,10 @@ func (c *Client) ParsePanelLink(rawURL string) (*PanelLink, error) {
 		return nil, fmt.Errorf("grafana: url must not contain credentials")
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if !hostAllowed(host, c.hosts) {
+	if host == "" {
+		return nil, ErrNotAPanelURL
+	}
+	if !c.UsesAnonymousTransport() && !hostAllowed(host, c.hosts) {
 		return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
 	}
 
@@ -200,6 +214,10 @@ func (c *Client) ParsePanelLink(rawURL string) (*PanelLink, error) {
 	link.OrgID = strings.TrimSpace(query.Get("orgId"))
 	link.FromRaw = strings.TrimSpace(query.Get("from"))
 	link.ToRaw = strings.TrimSpace(query.Get("to"))
+
+	if c.UsesAnonymousTransport() && (!validAnonymousVariables(link) || !validAnonymousOrganization(link.OrgID)) {
+		return nil, errors.New("Grafana 链接的组织或变量格式无效")
+	}
 
 	now := time.Now()
 	link.To = parseTimeParam(link.ToRaw, now, now.UnixMilli())
@@ -378,6 +396,7 @@ type dsQueryResponse struct {
 
 // queryPlan 是一条待执行的查询及其来源信息。
 type queryPlan struct {
+	ref     string
 	request queryRequest
 	panel   string
 	section string
@@ -424,6 +443,13 @@ func (c *Client) Evidence(ctx context.Context, rawURL, question string) (*vision
 		return nil, err
 	}
 
+	if c.UsesAnonymousTransport() {
+		from, to := timeRange(link)
+		if to-from > int64(24*time.Hour/time.Millisecond) {
+			return nil, errors.New("Grafana 链接的查询时间范围不能超过 24 小时")
+		}
+	}
+
 	dash, err := c.fetchDashboard(ctx, link)
 	if err != nil {
 		return nil, err
@@ -456,7 +482,7 @@ func (c *Client) Evidence(ctx context.Context, rawURL, question string) (*vision
 		return nil, fmt.Errorf("%w: 已执行 %d 条查询，均无数据", ErrNoData, len(outcomes))
 	}
 
-	return buildEvidence(dash.Dashboard.Title, link, plans, outcomes, failedPanels, emptyPanels), nil
+	return buildEvidence(dash.Dashboard.Title, link, plans, outcomes, failedPanels, emptyPanels, "Grafana API 实取"), nil
 }
 
 func (c *Client) fetchDashboard(ctx context.Context, link *PanelLink) (*dashboardResponse, error) {
@@ -488,8 +514,13 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, body []byt
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.UsesAnonymousTransport() {
+		if org := req.URL.Query().Get("orgId"); org != "" {
+			req.Header.Set("X-Grafana-Org-Id", org)
+		}
+	}
 	// 匿名访问：不发送 Authorization，避免无效凭证反而被拒。
-	if c.token != "" {
+	if c.token != "" && hostAllowed(strings.ToLower(req.URL.Hostname()), c.tokenHosts) {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
@@ -605,7 +636,7 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 			}
 			dsType := datasourceType(datasource)
 			// 表达式面板（__expr__）依赖同一次请求内其它 refId，单独请求没有意义。
-			if dsType == "__expr__" || t.Hide || t.Type == "math" {
+			if dsType == "__expr__" || t.Hide || t.Type == "math" || (c.UsesAnonymousTransport() && link.PanelID > 0 && dsType != "influxdb") {
 				continue
 			}
 			statement := strings.TrimSpace(t.Query)
@@ -621,12 +652,12 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 				refID = "Q"
 			}
 			// refId 在单次请求内必须唯一，否则结果会互相覆盖。
-			refID = fmt.Sprintf("%s_%d", refID, len(plans)+1)
+			requestRef := fmt.Sprintf("%s_%d", refID, len(plans)+1)
 
 			interpolated := interpolate(statement, link, dsType, time.Duration(intervalMs)*time.Millisecond)
 
 			request := queryRequest{
-				RefID:         refID,
+				RefID:         requestRef,
 				Datasource:    datasource,
 				IntervalMs:    intervalMs,
 				MaxDataPoints: c.maxDataPoints,
@@ -642,6 +673,7 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 			}
 
 			plans = append(plans, queryPlan{
+				ref:     refID,
 				request: request,
 				panel:   firstNonEmpty(item.path, item.panel.Title, fmt.Sprintf("面板%d", item.panel.ID)),
 				section: item.section,
@@ -652,7 +684,7 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 		}
 	}
 	// 从看板真实的 PCS 型号查询派生同设备的原始故障/告警字查询，避免只依赖事件面板。
-	if c.maxQueries >= 3 {
+	if c.maxQueries >= 3 && (!c.UsesAnonymousTransport() || link.PanelID == 0) {
 		for _, plan := range plans {
 			if !pcsModelFieldPattern.MatchString(plan.source) || plan.dsType != "influxdb" {
 				continue
@@ -886,6 +918,7 @@ func buildEvidence(
 	plans []queryPlan,
 	outcomes []queryOutcome,
 	failedPanels, emptyPanels []string,
+	source string,
 ) *vision.Evidence {
 	evidence := &vision.Evidence{
 		Title:     firstNonEmpty(dashTitle, link.DashboardUID),
@@ -1009,14 +1042,14 @@ func buildEvidence(
 	}
 
 	notes := []string{
-		fmt.Sprintf("数据来源：Grafana API 实取（非截图 OCR）；看板「%s」uid=%s", evidence.Title, link.DashboardUID),
+		fmt.Sprintf("数据来源：%s（非截图 OCR）；看板「%s」uid=%s", source, evidence.Title, link.DashboardUID),
 		fmt.Sprintf("时间范围：%s（来自链接参数 from/to）", link.RangeLabel()),
 		fmt.Sprintf("查询：%d 条语句 / 成功 %d / 覆盖面板 %d", len(plans), successCount(outcomes), len(groups)),
 	}
 	if len(coveredPanels) > 0 {
 		notes = append(notes, "覆盖面板："+truncate(strings.Join(coveredPanels, "、"), 300))
 	}
-	if len(plans) > 0 {
+	if len(plans) > 0 && plans[0].request.IntervalMs > 0 {
 		notes = append(notes, fmt.Sprintf("步长 intervalMs=%d，每序列最多 %d 点；数值为数据源聚合点（如 Flux aggregateWindow），不是原始逐条采集值", plans[0].request.IntervalMs, plans[0].request.MaxDataPoints))
 	}
 	if vars := link.VarSummary(); vars != "" {
@@ -1086,26 +1119,30 @@ func summarizeFrame(f frame, panelUnit string) []fieldSummary {
 		values := make([]float64, 0, len(raw))
 		times := make([]string, 0, len(raw))
 		texts := make([]string, 0, len(raw))
-		for _, item := range raw {
+		textTimes := make([]string, 0, len(raw))
+		for row, item := range raw {
+			if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
+				continue
+			}
+			at := ""
+			if timeColumn >= 0 && timeColumn < len(f.Data.Values) && row < len(f.Data.Values[timeColumn]) {
+				at = decodeTime(f.Data.Values[timeColumn][row])
+			}
 			var num float64
 			if err := json.Unmarshal(item, &num); err == nil {
 				values = append(values, num)
+				times = append(times, at)
 				continue
 			}
 			var text string
 			if err := json.Unmarshal(item, &text); err == nil {
 				texts = append(texts, text)
-			}
-		}
-
-		// 时间列单独解码，和数值列按行对齐。
-		if timeColumn >= 0 && timeColumn < len(f.Data.Values) {
-			for _, item := range f.Data.Values[timeColumn] {
-				times = append(times, decodeTime(item))
+				textTimes = append(textTimes, at)
 			}
 		}
 
 		if len(values) > 0 {
+			summary.Points = len(values)
 			last := values[len(values)-1]
 			minV, maxV := values[0], values[0]
 			minIndex, maxIndex := 0, 0
@@ -1141,11 +1178,10 @@ func summarizeFrame(f frame, panelUnit string) []fieldSummary {
 
 		if len(texts) > 0 {
 			summary.Kind = "string"
+			summary.Points = len(texts)
 			summary.Last = texts[len(texts)-1]
-			if n := len(times); n > 0 {
-				summary.LastAt = times[n-1]
-			}
-			changes, count := stateChangesText(texts, times, 8)
+			summary.LastAt = textTimes[len(textTimes)-1]
+			changes, count := stateChangesText(texts, textTimes, 8)
 			summary.Changes = changes
 			summary.ChangeNum = count
 			out = append(out, summary)
