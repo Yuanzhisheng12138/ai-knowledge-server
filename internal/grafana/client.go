@@ -114,14 +114,15 @@ func (l *PanelLink) Source() string {
 
 // Client 调用 Grafana HTTP API。
 type Client struct {
-	anonymous     bool
-	token         string
-	tokenHosts    []string
-	hosts         []string
-	maxPanels     int
-	maxQueries    int
-	maxDataPoints int
-	client        *http.Client
+	sharedMiniOrigins map[string]bool
+	anonymous         bool
+	token             string
+	tokenHosts        []string
+	hosts             []string
+	maxPanels         int
+	maxQueries        int
+	maxDataPoints     int
+	client            *http.Client
 }
 
 // New 创建客户端。零值配置使用保守默认：20 面板 / 50 查询 / 200 点。
@@ -215,13 +216,18 @@ func (c *Client) ParsePanelLink(rawURL string) (*PanelLink, error) {
 	link.FromRaw = strings.TrimSpace(query.Get("from"))
 	link.ToRaw = strings.TrimSpace(query.Get("to"))
 
-	if c.UsesAnonymousTransport() && (!validAnonymousVariables(link) || !validAnonymousOrganization(link.OrgID)) {
-		return nil, errors.New("Grafana 链接的组织或变量格式无效")
+	if c.UsesAnonymousTransport() {
+		if !validAnonymousOrganization(link.OrgID) {
+			return nil, fmt.Errorf("%w：orgId 必须是正整数", errInvalidGrafanaVariables)
+		}
+		if err := validateAnonymousVariables(link, true); err != nil {
+			return nil, err
+		}
 	}
 
 	now := time.Now()
 	link.To = parseTimeParam(link.ToRaw, now, now.UnixMilli())
-	link.From = parseTimeParam(link.FromRaw, now, link.To)
+	link.From = parseTimeParam(link.FromRaw, now, link.To-time.Hour.Milliseconds())
 	return link, nil
 }
 
@@ -230,7 +236,7 @@ var timeParamPattern = regexp.MustCompile(`^now(?:([+-])(\d+)([smhdwMy]?))?(?:/(
 
 // parseTimeParam 解析 Grafana 的时间参数。
 //
-// 支持：毫秒/秒时间戳、now、now-6h、now+30m、now/d。无法解析时返回 fallback。
+// 支持：毫秒/秒时间戳、RFC3339、now、now-6h、now+30m、now/d。无法解析时返回 fallback。
 func parseTimeParam(raw string, now time.Time, fallback int64) int64 {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -242,6 +248,9 @@ func parseTimeParam(raw string, now time.Time, fallback int64) int64 {
 			return ms * 1000
 		}
 		return ms
+	}
+	if absolute, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return absolute.UnixMilli()
 	}
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(lower, "now") {
@@ -318,8 +327,16 @@ func truncateTime(t time.Time, unit string) time.Time {
 // 看板 JSON 的最小结构：面板树、数据源、查询、字段单位与模板变量。
 type dashboardResponse struct {
 	Dashboard struct {
-		Title  string  `json:"title"`
-		Panels []panel `json:"panels"`
+		Title      string  `json:"title"`
+		Panels     []panel `json:"panels"`
+		Templating struct {
+			List []struct {
+				Name    string `json:"name"`
+				Current struct {
+					Value json.RawMessage `json:"value"`
+				} `json:"current"`
+			} `json:"list"`
+		} `json:"templating"`
 	} `json:"dashboard"`
 }
 
@@ -396,13 +413,14 @@ type dsQueryResponse struct {
 
 // queryPlan 是一条待执行的查询及其来源信息。
 type queryPlan struct {
-	ref     string
-	request queryRequest
-	panel   string
-	section string
-	source  string // 插值后的语句，用于展示与复核
-	dsType  string
-	unit    string
+	inputError string
+	ref        string
+	request    queryRequest
+	panel      string
+	section    string
+	source     string // 插值后的语句，用于展示与复核
+	dsType     string
+	unit       string
 }
 
 // fieldSummary 是单个字段的统计摘要。
@@ -420,6 +438,7 @@ type fieldSummary struct {
 	Points    int
 	Changes   []string
 	ChangeNum int
+	samples   []vision.CurveSample
 }
 
 // queryOutcome 是一条查询的执行结果。
@@ -654,7 +673,14 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 			// refId 在单次请求内必须唯一，否则结果会互相覆盖。
 			requestRef := fmt.Sprintf("%s_%d", refID, len(plans)+1)
 
-			interpolated := interpolate(statement, link, dsType, time.Duration(intervalMs)*time.Millisecond)
+			var inputError string
+			if c.UsesAnonymousTransport() {
+				inputError = anonymousDisplayNameQueryError(statement, link)
+			}
+			interpolated := ""
+			if inputError == "" {
+				interpolated = interpolate(statement, link, dsType, time.Duration(intervalMs)*time.Millisecond)
+			}
 
 			request := queryRequest{
 				RefID:         requestRef,
@@ -673,13 +699,14 @@ func (c *Client) buildQueries(dash *dashboardResponse, link *PanelLink, question
 			}
 
 			plans = append(plans, queryPlan{
-				ref:     refID,
-				request: request,
-				panel:   firstNonEmpty(item.path, item.panel.Title, fmt.Sprintf("面板%d", item.panel.ID)),
-				section: item.section,
-				source:  interpolated,
-				dsType:  dsType,
-				unit:    unitLabel(item.panel.FieldConfig.Defaults.Unit),
+				inputError: inputError,
+				ref:        refID,
+				request:    request,
+				panel:      firstNonEmpty(item.path, item.panel.Title, fmt.Sprintf("面板%d", item.panel.ID)),
+				section:    item.section,
+				source:     interpolated,
+				dsType:     dsType,
+				unit:       unitLabel(item.panel.FieldConfig.Defaults.Unit),
 			})
 		}
 	}
@@ -868,7 +895,12 @@ func (c *Client) runQueries(ctx context.Context, link *PanelLink, plans []queryP
 	from, to := timeRange(link)
 	requests := make([]queryRequest, 0, len(plans))
 	for _, plan := range plans {
-		requests = append(requests, plan.request)
+		if plan.inputError == "" {
+			requests = append(requests, plan.request)
+		}
+	}
+	if len(requests) == 0 {
+		return singleErrorOutcomes(plans, "")
 	}
 
 	body, err := json.Marshal(dsQueryBody{Queries: requests, From: strconv.FormatInt(from, 10), To: strconv.FormatInt(to, 10)})
@@ -888,7 +920,11 @@ func (c *Client) runQueries(ctx context.Context, link *PanelLink, plans []queryP
 
 	outcomes := make([]queryOutcome, 0, len(plans))
 	for _, plan := range plans {
-		outcome := queryOutcome{plan: plan}
+		outcome := queryOutcome{plan: plan, err: plan.inputError}
+		if outcome.err != "" {
+			outcomes = append(outcomes, outcome)
+			continue
+		}
 		result, ok := parsed.Results[plan.request.RefID]
 		if !ok {
 			outcome.err = "查询结果缺失"
@@ -906,7 +942,7 @@ func (c *Client) runQueries(ctx context.Context, link *PanelLink, plans []queryP
 func singleErrorOutcomes(plans []queryPlan, message string) []queryOutcome {
 	out := make([]queryOutcome, 0, len(plans))
 	for _, plan := range plans {
-		out = append(out, queryOutcome{plan: plan, err: message})
+		out = append(out, queryOutcome{plan: plan, err: firstNonEmpty(plan.inputError, message)})
 	}
 	return out
 }
@@ -936,6 +972,7 @@ func buildEvidence(
 	index := make(map[string]int, 16)
 
 	totalFrames, totalPoints := 0, 0
+	from, to := timeRange(link)
 	for _, outcome := range outcomes {
 		if outcome.err != "" {
 			continue
@@ -966,6 +1003,18 @@ func buildEvidence(
 				if count := seen[summary.Field]; count > 1 {
 					summary.Field = fmt.Sprintf("%s#%d", summary.Field, count)
 				}
+				if len(summary.samples) != 0 {
+					name := outcome.plan.panel + " / " + summary.Field
+					if outcome.plan.ref != "" {
+						name += " [" + outcome.plan.ref + "]"
+					}
+					curve, fact := analyzeCurve(name, summary.Unit, summary.samples, from, to)
+					if len(curve.Samples) != 0 {
+						evidence.Curves = append(evidence.Curves, curve)
+						evidence.CurveFacts = append(evidence.CurveFacts, fact)
+					}
+				}
+				summary.samples = nil
 				groups[idx].fields = append(groups[idx].fields, summary)
 			}
 		}
@@ -1050,7 +1099,7 @@ func buildEvidence(
 		notes = append(notes, "覆盖面板："+truncate(strings.Join(coveredPanels, "、"), 300))
 	}
 	if len(plans) > 0 && plans[0].request.IntervalMs > 0 {
-		notes = append(notes, fmt.Sprintf("步长 intervalMs=%d，每序列最多 %d 点；数值为数据源聚合点（如 Flux aggregateWindow），不是原始逐条采集值", plans[0].request.IntervalMs, plans[0].request.MaxDataPoints))
+		notes = append(notes, fmt.Sprintf("查询请求步长 intervalMs=%d，MaxDataPoints=%d；点的分辨率取决于 Grafana 面板和数据源查询", plans[0].request.IntervalMs, plans[0].request.MaxDataPoints))
 	}
 	if vars := link.VarSummary(); vars != "" {
 		notes = append(notes, "变量："+vars)
@@ -1106,6 +1155,9 @@ func summarizeFrame(f frame, panelUnit string) []fieldSummary {
 		}
 
 		fieldName := fields[column].Name
+		if strings.EqualFold(fieldName, "value") || strings.EqualFold(fieldName, "_value") {
+			fieldName = firstNonEmpty(fields[column].Labels["_field"], fieldName)
+		}
 		if index := fields[column].Labels["deviceIndex"]; index != "" {
 			fieldName += " - " + index + "#"
 		}
@@ -1124,14 +1176,18 @@ func summarizeFrame(f frame, panelUnit string) []fieldSummary {
 			if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
 				continue
 			}
-			at := ""
+			var at string
+			var timestamp time.Time
 			if timeColumn >= 0 && timeColumn < len(f.Data.Values) && row < len(f.Data.Values[timeColumn]) {
-				at = decodeTime(f.Data.Values[timeColumn][row])
+				timestamp, at = decodeFrameTime(f.Data.Values[timeColumn][row])
 			}
 			var num float64
 			if err := json.Unmarshal(item, &num); err == nil {
 				values = append(values, num)
 				times = append(times, at)
+				if !timestamp.IsZero() {
+					summary.samples = append(summary.samples, vision.CurveSample{TimeMS: timestamp.UnixMilli(), Value: num})
+				}
 				continue
 			}
 			var text string
@@ -1256,20 +1312,21 @@ func stateChangesText(values []string, times []string, limit int) ([]string, int
 	return changes, count
 }
 
-// decodeTime 把帧里的时间列转成可读时间（毫秒数或 RFC3339 字符串）。
-func decodeTime(raw json.RawMessage) string {
+// decodeFrameTime 保留帧的时间戳精度，也返回现有统计使用的展示时间。
+func decodeFrameTime(raw json.RawMessage) (time.Time, string) {
 	var ms float64
 	if err := json.Unmarshal(raw, &ms); err == nil && ms > 0 {
-		return time.UnixMilli(int64(ms)).Format("2006-01-02 15:04:05")
+		at := time.UnixMilli(int64(ms))
+		return at, at.Format("2006-01-02 15:04:05")
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil && text != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, text); err == nil {
-			return parsed.Format("2006-01-02 15:04:05")
+			return parsed, parsed.Format("2006-01-02 15:04:05")
 		}
-		return text
+		return time.Time{}, text
 	}
-	return ""
+	return time.Time{}, ""
 }
 
 // renderFieldFact 生成面向分析模型的事实描述。

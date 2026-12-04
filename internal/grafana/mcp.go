@@ -23,11 +23,12 @@ import (
 )
 
 type MCPTarget struct {
-	Alias         string    `json:"alias"`
-	KnowledgeID   uuid.UUID `json:"knowledge_base_id"`
-	URL           string    `json:"url"`
-	QueryIndex    int       `json:"query_index"`
-	MiniDashboard string    `json:"-"`
+	Alias                string    `json:"alias"`
+	KnowledgeID          uuid.UUID `json:"knowledge_base_id"`
+	URL                  string    `json:"url"`
+	QueryIndex           int       `json:"query_index"`
+	TroubleshootingScope string    `json:"-"`
+	MiniDashboard        string    `json:"-"`
 }
 
 type MCPClient struct {
@@ -257,6 +258,9 @@ func (c *MCPClient) validatePanelScope(target MCPTarget, complete bool) error {
 		return errors.New("查询序号须在 0–31 之间")
 	}
 	link, err := c.panels.ParsePanelLink(target.URL)
+	if errors.Is(err, errInvalidGrafanaVariables) {
+		return err
+	}
 	if len(target.URL) > 4096 || err != nil || link.PanelID <= 0 {
 		return errors.New("请填写允许的 Grafana 面板链接，并包含 viewPanel 或 panelId")
 	}
@@ -271,11 +275,11 @@ func (c *MCPClient) validatePanelScope(target MCPTarget, complete bool) error {
 
 func (c *MCPClient) inDashboardScope(kbID uuid.UUID, link *PanelLink, complete bool) bool {
 	if c.UsesAnonymousTransport() {
-		return validAnonymousVariables(link) && validAnonymousOrganization(link.OrgID)
+		return validateAnonymousVariables(link, true) == nil && validAnonymousOrganization(link.OrgID)
 	}
 	if c.AnonymousEnabled() {
 		return strings.ToLower(link.BaseURL) == c.anonymousOrigin &&
-			c.sameOrganization(link.OrgID, c.anonymousOrg) && validAnonymousVariables(link)
+			c.sameOrganization(link.OrgID, c.anonymousOrg) && validateAnonymousVariables(link, false) == nil
 	}
 	for _, scope := range c.scopes[kbID] {
 		if scope.BaseURL != link.BaseURL || scope.OrgID != link.OrgID || scope.DashboardUID != link.DashboardUID {
@@ -405,7 +409,7 @@ func (c *MCPClient) Evidence(ctx context.Context, target MCPTarget, window time.
 		return nil, sourceURL, fmt.Errorf("decode InfluxDB frames: %w", err)
 	}
 
-	plan := queryPlan{panel: firstNonEmpty(panelResult.PanelTitle, target.Alias), source: panelResult.Query}
+	plan := queryPlan{panel: firstNonEmpty(panelResult.PanelTitle, target.Alias), source: panelResult.Query, ref: strconv.Itoa(target.QueryIndex)}
 	outcomes := []queryOutcome{{plan: plan, frames: influx.RawFrames}}
 	evidence := buildEvidence(plan.panel, link, []queryPlan{plan}, outcomes, nil, nil, "Grafana MCP 实取")
 	if len(evidence.Facts) == 0 {

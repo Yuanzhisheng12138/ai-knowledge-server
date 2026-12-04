@@ -22,8 +22,9 @@ type PanelOption struct {
 }
 
 type DashboardPanels struct {
-	Title  string        `json:"title"`
-	Panels []PanelOption `json:"panels"`
+	DefaultBucket string        `json:"-"`
+	Title         string        `json:"title"`
+	Panels        []PanelOption `json:"panels"`
 }
 
 func (c *MCPClient) ValidateDashboardLink(kbID uuid.UUID, raw string) (*PanelLink, error) {
@@ -34,6 +35,9 @@ func (c *MCPClient) ValidateDashboardLink(kbID uuid.UUID, raw string) (*PanelLin
 		return nil, errors.New("这个知识库还没有管理员授权的 Grafana 看板")
 	}
 	link, err := c.panels.ParsePanelLink(raw)
+	if errors.Is(err, errInvalidGrafanaVariables) {
+		return nil, err
+	}
 	if len(raw) > 4096 || err != nil || !c.inDashboardScope(kbID, link, false) {
 		if c.UsesAnonymousTransport() {
 			return nil, errors.New("请粘贴完整的 Grafana 看板链接，并核对组织与设备变量")
@@ -93,6 +97,16 @@ func (c *MCPClient) ListDashboardPanels(ctx context.Context, link *PanelLink) (*
 
 func dashboardPanelOptions(dashboard dashboardResponse, direct bool) *DashboardPanels {
 	out := &DashboardPanels{Title: dashboard.Dashboard.Title, Panels: []PanelOption{}}
+	for _, variable := range dashboard.Dashboard.Templating.List {
+		if variable.Name != "bucket" {
+			continue
+		}
+		var value string
+		if json.Unmarshal(variable.Current.Value, &value) == nil && anonymousVariable.MatchString(value) {
+			out.DefaultBucket = value
+		}
+		break
+	}
 	var walk func([]panel, string)
 	walk = func(items []panel, group string) {
 		for _, item := range items {

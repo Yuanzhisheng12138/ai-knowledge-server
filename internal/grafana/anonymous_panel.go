@@ -41,6 +41,8 @@ func (c *Client) anonymousPanelEvidence(ctx context.Context, link *PanelLink, so
 			}
 			report.Facts = append(report.Facts, part.Facts...)
 			report.Series = append(report.Series, part.Series...)
+			report.CurveFacts = append(report.CurveFacts, part.CurveFacts...)
+			report.Curves = append(report.Curves, part.Curves...)
 			if len(part.Table) != 0 {
 				status.Status = "ok"
 			}

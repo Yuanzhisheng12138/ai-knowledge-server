@@ -86,8 +86,7 @@ func (c *MCPClient) MatchesContext(target MCPTarget, raw string, samePanel bool)
 	return c.matchesContext(target, raw, samePanel, false)
 }
 
-// MatchesMiniDashboardContext keeps otherwise identical dashboard UIDs in
-// different Grafana instances from competing for the same pasted link.
+// MatchesMiniDashboardContext allows cross-origin matches only within the configured group.
 func (c *MCPClient) MatchesMiniDashboardContext(target MCPTarget, raw string) bool {
 	return c.matchesContext(target, raw, false, true)
 }
@@ -108,7 +107,11 @@ func (c *MCPClient) matchesContext(target MCPTarget, raw string, samePanel, mini
 	if !c.UsesAnonymousTransport() {
 		return template.BaseURL == source.BaseURL
 	}
-	return !miniDashboard || normalizedOrigin(template.BaseURL) == normalizedOrigin(source.BaseURL)
+	if !miniDashboard {
+		return true
+	}
+	templateOrigin, sourceOrigin := normalizedOrigin(template.BaseURL), normalizedOrigin(source.BaseURL)
+	return templateOrigin == sourceOrigin || (c.panels.sharedMiniOrigins[templateOrigin] && c.panels.sharedMiniOrigins[sourceOrigin])
 }
 
 // ParsePanelLink already validated the URL. Treat the default port and a
@@ -128,6 +131,21 @@ func normalizedOrigin(origin string) string {
 }
 
 func (c *MCPClient) ResolvePanelTarget(target MCPTarget, raw string) (MCPTarget, error) {
+	return c.resolvePanelTarget(target, raw, false)
+}
+
+func (c *MCPClient) ResolveMiniDashboardTarget(target MCPTarget, raw string) (MCPTarget, bool, error) {
+	if !c.MatchesMiniDashboardContext(target, raw) {
+		return target, false, errors.New("粘贴的 Grafana 链接与 mini Dashboard 的来源、看板或组织不一致")
+	}
+	template, _ := c.panels.ParsePanelLink(target.URL)
+	source, _ := c.panels.ParsePanelLink(raw)
+	regional := normalizedOrigin(template.BaseURL) != normalizedOrigin(source.BaseURL)
+	resolved, err := c.resolvePanelTarget(target, raw, regional)
+	return resolved, regional, err
+}
+
+func (c *MCPClient) resolvePanelTarget(target MCPTarget, raw string, regional bool) (MCPTarget, error) {
 	if raw == "" {
 		if err := c.ValidateManagedPanel(target); err != nil {
 			return target, errors.New("请粘贴包含设备变量的完整 Grafana 链接，再查询此面板")
@@ -140,6 +158,9 @@ func (c *MCPClient) ResolvePanelTarget(target MCPTarget, raw string) (MCPTarget,
 	template, _ := c.panels.ParsePanelLink(target.URL)
 	source, _ := c.panels.ParsePanelLink(raw)
 	for name, values := range template.Vars {
+		if regional && name == "bucket" {
+			continue
+		}
 		if supplied, exists := source.Vars[name]; exists && !slices.Equal(values, supplied) {
 			return target, fmt.Errorf("链接里的固定变量 %q 与面板模板不一致", name)
 		}
@@ -179,20 +200,26 @@ func (c *MCPClient) ResolvePanelTarget(target MCPTarget, raw string) (MCPTarget,
 // PanelEvidence discovers the target indexes before querying. Grafana MCP
 // executes one query index per call, so we combine the results here.
 func (c *MCPClient) PanelEvidence(ctx context.Context, target MCPTarget, window time.Duration) (*vision.Evidence, string, []PanelQueryStatus, error) {
+	return c.PanelEvidenceAt(ctx, target, window, time.Now())
+}
+
+// PanelEvidenceAt anchors relative Grafana links to the same instant across a batch of panels.
+func (c *MCPClient) PanelEvidenceAt(ctx context.Context, target MCPTarget, window time.Duration, now time.Time) (*vision.Evidence, string, []PanelQueryStatus, error) {
 	if err := c.ValidateManagedPanel(target); err != nil {
 		return nil, "", nil, err
 	}
 	link, _ := c.panels.ParsePanelLink(target.URL)
-	if window <= 0 {
-		if link.FromRaw == "" || link.To <= link.From {
-			window = time.Hour
-		} else if link.To-link.From > int64(24*time.Hour/time.Millisecond) {
-			return nil, "", nil, errors.New("Grafana 链接的查询时间范围不能超过 24 小时")
-		}
-	}
 	if window > 0 {
-		now := time.Now().UTC()
 		link.From, link.To = now.Add(-window).UnixMilli(), now.UnixMilli()
+	} else {
+		link.To = parseTimeParam(link.ToRaw, now, now.UnixMilli())
+		link.From = parseTimeParam(link.FromRaw, now, link.To-time.Hour.Milliseconds())
+		if link.To <= link.From {
+			return nil, target.URL, nil, errors.New("Grafana 链接的结束时间须晚于开始时间")
+		}
+		if link.To-link.From > (24 * time.Hour).Milliseconds() {
+			return nil, target.URL, nil, errors.New("Grafana 链接的查询时间范围不能超过 24 小时")
+		}
 	}
 	normalized, _ := url.Parse(target.URL)
 	params := normalized.Query()
@@ -294,6 +321,13 @@ func (c *MCPClient) PanelEvidence(ctx context.Context, target MCPTarget, window 
 			report.Facts = append(report.Facts, "查询 "+label+"："+fact)
 		}
 		report.Series = append(report.Series, result.evidence.Series...)
+		for _, curve := range result.evidence.Curves {
+			curve.Name = "查询 " + label + " " + curve.Name
+			report.Curves = append(report.Curves, curve)
+		}
+		for _, fact := range result.evidence.CurveFacts {
+			report.CurveFacts = append(report.CurveFacts, "查询 "+label+" "+fact)
+		}
 	}
 	if len(report.Table) == 0 {
 		if failed > 0 {
